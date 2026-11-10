@@ -154,7 +154,8 @@ struct SensorSettings {
     scan_rate_hz: f64,
     /// Analog input numbers to stream (`7` means `AIN7`), in scan order.
     channels_enabled: Vec<u8>,
-    /// Gain setting from the dashboard. Not used by the streamer.
+    /// Input gain: 1, 10, 100 or 1000 select the +/-10, 1, 0.1 or 0.01 V range
+    /// ([`ain_range_volts`]); any other value means +/-10 V.
     gains: i32,
     /// Per-channel data format labels. Not used by the streamer.
     data_formats: Vec<String>,
@@ -198,12 +199,41 @@ struct SampleConfig {
     nats_stream: String,
     /// Archiver file rotation period in seconds. Not used by the streamer.
     rotate_secs: u64,
+    /// Analog input range in volts (+/-), from the dashboard's `gains`.
+    #[serde(default = "full_scale_range")]
+    ain_range_v: f64,
+}
+
+/// Default analog input range, +/-10 V (gain 1).
+fn full_scale_range() -> f64 {
+    10.0
+}
+
+/// Maps the dashboard's gain to a T7 analog input range.
+///
+/// The T7 amplifies by choosing a smaller input range: gain 10 reads +/-1 V with
+/// ten times finer steps than +/-10 V.
+///
+/// # Arguments
+///
+/// * `gain` - `gains` from the configuration.
+///
+/// # Returns
+///
+/// 10.0, 1.0, 0.1 or 0.01 V for gain 1, 10, 100 or 1000; 10.0 for anything else.
+fn ain_range_volts(gain: i32) -> f64 {
+    match gain {
+        10 => 1.0,
+        100 => 0.1,
+        1000 => 0.01,
+        _ => full_scale_range(),
+    }
 }
 
 /// Converts the dashboard JSON shape into the runtime sampling configuration.
 ///
-/// Copies the used fields and drops `max_channels`, `gains`, `data_formats` and
-/// `measurement_units`.
+/// Copies the used fields, turns `gains` into an input range, and drops
+/// `max_channels`, `data_formats` and `measurement_units`.
 ///
 /// # Arguments
 ///
@@ -224,6 +254,7 @@ fn sample_config_from_nested(nested: NestedConfig) -> SampleConfig {
         nats_subject: nested.nats_subject,
         nats_stream: nested.nats_stream,
         rotate_secs: nested.rotate_secs,
+        ain_range_v: ain_range_volts(raw.gains),
     }
 }
 
@@ -1441,8 +1472,9 @@ fn derive_sample_interval_ns(actual_rate: f64) -> Result<u64, LJMError> {
 /// 1. Creates or updates the JetStream stream ([`ensure_stream_exists`]).
 /// 2. Opens and checks the LabJack (`labjack::open_labjack_from_env`) and wraps
 ///    the handle in a [`LabJackGuard`].
-/// 3. Configures all analog inputs as single-ended (T7 only), +/-10 V range,
-///    resolution index 0 and `STREAM_SETTLING_US` 0.
+/// 3. Configures all analog inputs as single-ended (T7 only), the range chosen by
+///    `gains` ([`ain_range_volts`]), resolution index 0 and `STREAM_SETTLING_US` 0
+///    (automatic settling, which lengthens for the smaller ranges).
 /// 4. Starts the hardware stream and derives the sample interval from the rate the
 ///    device actually runs at.
 /// 5. Reads batches on a blocking thread, replaces LJM dummy values with NaN,
@@ -1513,7 +1545,8 @@ async fn sample_with_config(
     if matches!(info.device_type, DeviceType::T7) {
         LJMLibrary::write_name(handle, "AIN_ALL_NEGATIVE_CH", 199_u32)?;
     }
-    LJMLibrary::write_name(handle, "AIN_ALL_RANGE", 10.0_f64)?;
+    LJMLibrary::write_name(handle, "AIN_ALL_RANGE", cfg.ain_range_v)?;
+    println!("[run #{run_id}] Input range +/-{} V", cfg.ain_range_v);
     LJMLibrary::write_name(handle, "AIN_ALL_RESOLUTION_INDEX", 0_u32)?;
     LJMLibrary::write_name(handle, "STREAM_SETTLING_US", 0_u32)?;
 
@@ -2230,6 +2263,16 @@ mod tests {
 
     /// Checks that each channel gets its own samples in scan order, and that the
     /// reused buffer holds only the latest channel.
+    #[test]
+    fn gains_select_the_t7_input_range() {
+        assert_eq!(ain_range_volts(1), 10.0);
+        assert_eq!(ain_range_volts(10), 1.0);
+        assert_eq!(ain_range_volts(100), 0.1);
+        assert_eq!(ain_range_volts(1000), 0.01);
+        assert_eq!(ain_range_volts(5), 10.0);
+        assert_eq!(ain_range_volts(0), 10.0);
+    }
+
     #[test]
     fn deinterleave_channel_splits_scans_and_reuses_buffer() {
         // Three channels, three scans: value = 10 * channel + scan.
