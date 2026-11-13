@@ -5,16 +5,28 @@
     import { configStore, readSession, sharedConnection } from "$lib/config-store";
     import type { LabJackConfig } from "$lib/labjack-config";
     import type { NatsService } from "$lib/nats.svelte";
-    import ChannelCard from "$lib/components/ChannelCard.svelte";
-    import ConnectionBanner from "$lib/components/ConnectionBanner.svelte";
     import ExportDialog from "$lib/components/ExportDialog.svelte";
-    import StatsPanel from "$lib/components/StatsPanel.svelte";
+    import ScopePlot from "$lib/components/ScopePlot.svelte";
     import { parseAssetNumberParam } from "$lib/plot/route";
-    import { connectionDotClass, connectionLabel, type LiveConnectionState } from "$lib/plot/connection";
-    import { pickInitialPlotChannels, plotChannelLimit, togglePlotSelection } from "$lib/plot/channel";
+    import { seedManualYLimits, type YRange } from "$lib/plot/axis";
+    import { connectionColorClass, connectionLabel, type LiveConnectionState } from "$lib/plot/connection";
+    import {
+        WINDOW_PRESETS_SEC,
+        inputRangeVolts,
+        isTriggerMode,
+        pickInitialPlotChannels,
+        plotChannelLimit,
+        streamProblemText,
+        togglePlotSelection,
+        windowSupported,
+        type ChannelPlotMode
+    } from "$lib/plot/channel";
+    import type { ChannelView } from "$lib/plot/channel-view.svelte";
     import { ExportJob } from "$lib/plot/export-job.svelte";
     import { LiveFeed } from "$lib/plot/live-feed.svelte";
-    import { channelUnitInfo } from "$lib/plot/units";
+    import { valueStats, type PlotAxis, type PlotSeries } from "$lib/plot/render";
+    import { scopeStatusText } from "$lib/plot/scope.svelte";
+    import { plotChannels, type PlotChannel } from "$lib/plot/units";
 
     /**
      * Decoding time allowed per animation frame, in ms. At least one batch per channel
@@ -28,6 +40,12 @@
      * animation frames (a background tab), in ms.
      */
     const BACKGROUND_PUMP_INTERVAL_MS = 1000;
+    /** Mode buttons of the toolbar, with their keyboard shortcut. */
+    const MODES: { mode: ChannelPlotMode; label: string; key: string }[] = [
+        { mode: "free_run", label: "Run", key: "r" },
+        { mode: "trigger_normal", label: "Normal", key: "n" },
+        { mode: "trigger_single", label: "Single", key: "s" }
+    ];
 
     /**
      * `asset_number` route parameter. Always a non-negative integer: `+page.ts` answers
@@ -57,7 +75,7 @@
      */
     let loadGeneration = 0;
     /**
-     * Connection state shown in the header, banner and Data Statistics: the feed's
+     * Connection state shown in the header: the feed's
      * once there is one, `connecting` while the page loads or reconnects, and
      * `disconnected` otherwise (no login, no connection, or no config to subscribe to).
      */
@@ -65,22 +83,88 @@
         feed && !reconnecting ? feed.connection : loading || reconnecting ? "connecting" : "disconnected"
     );
     /**
-     * The open export dialog: the config it was opened for (kept apart from the feed's,
-     * so the dialog and a running export survive a reload of the page's config), the
-     * channels ticked at first, and its export. `null` when closed.
+     * The open download dialog: the config it was opened for (kept apart from the
+     * feed's, so the dialog and a running export survive a reload of the page's
+     * config), the channels ticked at first, the ranges of its presets, and its
+     * export. `null` when closed.
      */
-    let exportDialog = $state.raw<{ config: LabJackConfig; channels: number[]; job: ExportJob } | null>(null);
+    let exportDialog = $state.raw<{
+        config: LabJackConfig;
+        channels: number[];
+        ranges: { screen: { start: number; end: number }; capture: { start: number; end: number } | null };
+        job: ExportJob;
+    } | null>(null);
     /** Most channels plotted at once: `PUBLIC_MAX_PLOT_CHANNELS`, else 2. */
     const maxPlotChannels = plotChannelLimit(env.PUBLIC_MAX_PLOT_CHANNELS);
     /** Channels chosen for plotting, at most {@link maxPlotChannels}. Only these are received. */
     let selectedPlotChannels = $state<Set<number>>(new Set());
     /** True when the server relays a camera (`PUBLIC_CAMERA=1`, see `routes/camera`). */
     const cameraAvailable = env.PUBLIC_CAMERA === "1";
-    /** Whether the camera column is shown; it streams only while shown. */
+    /** Whether the camera is shown; it streams only while shown. */
     let showCamera = $state<boolean>(false);
-    /** Selected channels in config order: the plot cards. */
-    const renderableChannels = $derived(
-        labjackConfig?.sensor_settings.channels_enabled.filter((channel) => selectedPlotChannels.has(channel)) ?? []
+    /** Stacked rows chosen by the user; channels with different units are always stacked. */
+    let stackedChosen = $state<boolean>(false);
+    /** The plot, asked for the Y range on screen when autoscale is turned off. */
+    let plot = $state<ReturnType<typeof ScopePlot> | undefined>();
+
+    /** Mode, time window, trigger and capture shared by all channels. */
+    const scope = $derived(feed?.scope ?? null);
+    /** Every enabled channel, for the rail. */
+    const channels = $derived(labjackConfig ? plotChannels(labjackConfig.sensor_settings) : []);
+    /** The shown channels with their state, in rail order. */
+    const shown = $derived(
+        channels.flatMap((channel) => {
+            const view = selectedPlotChannels.has(channel.channel) ? feed?.views.get(channel.channel) : undefined;
+            return view ? [{ ...channel, view }] : [];
+        })
+    );
+    /** One row per channel: chosen, or forced because the shown channels differ in unit. */
+    const mixedUnits = $derived(shown.some((channel) => channel.unit !== shown[0].unit));
+    const stacked = $derived(stackedChosen || mixedUnits);
+    const triggerMode = $derived(scope !== null && isTriggerMode(scope.mode));
+    /** The trigger source and its unit, for the level input. */
+    const source = $derived(shown.find((channel) => channel.channel === scope?.source));
+    /** Time axis of the plot: the capture while there is one, else the live window. */
+    const axis = $derived<PlotAxis>(
+        scope?.frame ? { kind: "capture", ...scope.frame } : { kind: "live", windowSec: scope?.windowSec ?? 1 }
+    );
+    /** The traces: each channel's part of the capture, else its live snapshot. */
+    const series = $derived<PlotSeries[]>(
+        shown.map(({ view, ...channel }) => ({
+            ...channel,
+            data: scope?.frame ? (scope.frame.data.get(channel.channel) ?? []) : view.liveData,
+            yRange: view.yRange
+        }))
+    );
+    /**
+     * Tile of each trace: the peak of the capture in a trigger mode, the minimum and
+     * maximum of the window in free run.
+     */
+    const tiles = $derived(
+        series.map((trace) => {
+            const newest = trace.data[trace.data.length - 1]?.timestamp ?? 0;
+            const stats =
+                axis.kind === "capture"
+                    ? valueStats(trace.data, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
+                    : valueStats(trace.data, newest - axis.windowSec * 1000, newest);
+            const text = !stats || (triggerMode && axis.kind === "live")
+                ? "—"
+                : triggerMode
+                    ? stats.peak.toFixed(3)
+                    : `${stats.min.toFixed(3)} / ${stats.max.toFixed(3)}`;
+            return { ...trace, text };
+        })
+    );
+    /**
+     * What the Y control edits: one entry per row of the plot. In overlay the one
+     * entry sets the limits of every shown channel.
+     */
+    const yTargets = $derived<{ channel: PlotChannel; views: ChannelView[] }[]>(
+        stacked
+            ? shown.map(({ view, ...channel }) => ({ channel, views: [view] }))
+            : shown.length > 0
+                ? [{ channel: shown[0], views: shown.map((entry) => entry.view) }]
+                : []
     );
 
     /**
@@ -142,11 +226,13 @@
 
             const found = await configStore.findByAsset(assetNumber, key);
             if (superseded()) return;
+            // `startFeed` above may have set the feed; TypeScript cannot see that.
+            const started = feed as LiveFeed | null;
             if (!found) {
-                feed?.close();
+                started?.close();
                 feed = null;
                 error = `LabJack with asset number ${assetNumber} not found`;
-            } else if (JSON.stringify(found.config) !== JSON.stringify(feed?.config)) {
+            } else if (JSON.stringify(found.config) !== JSON.stringify(started?.config)) {
                 startFeed(service, found.config);
             }
         } catch (err) {
@@ -166,8 +252,8 @@
      *
      * @param service - The shared connection.
      * @param config - Config to plot.
-     * @param keep - Feed whose channel views (mode, axis and trigger settings) the new
-     *   one takes over; omit to start every channel with default settings.
+     * @param keep - Feed whose channel views and scope (mode, window, trigger and
+     *   display settings) the new one takes over; omit to start with default settings.
      */
     function startFeed(service: NatsService, config: LabJackConfig, keep?: LiveFeed) {
         feed?.close();
@@ -176,7 +262,7 @@
             selectedPlotChannels,
             maxPlotChannels
         );
-        const next = new LiveFeed(service, config, keep?.views);
+        const next = new LiveFeed(service, config, keep);
         feed = next;
         try {
             next.select(selectedPlotChannels);
@@ -188,8 +274,8 @@
 
     /**
      * Subscribes again after the connection closed, on a new shared connection, from
-     * the config already in memory: no KV read, and every channel keeps its settings.
-     * If no connection can be opened the banner stays.
+     * the config already in memory: no KV read, and the screen keeps its settings.
+     * If no connection can be opened the header stays Offline.
      */
     async function reconnect() {
         const lost = feed;
@@ -223,22 +309,90 @@
     }
 
     /**
-     * Opens the export form with the plotted channels (all enabled channels if none is
-     * plotted) ticked.
+     * Opens the download dialog with the shown channels (all enabled channels if none
+     * is shown) ticked, and the range the plot shows: the capture on screen, else the
+     * time window ending at the newest sample.
      */
     function openExportModal() {
-        if (!labjackConfig) return;
+        if (!labjackConfig || !scope) return;
+        const frame = scope.frame;
+        const newest = Math.max(...shown.map((channel) => channel.view.liveData.at(-1)?.timestamp ?? 0)) || Date.now();
+        const last = scope.lastCapture;
         exportDialog = {
             config: labjackConfig,
-            channels: renderableChannels.length > 0 ? renderableChannels : labjackConfig.sensor_settings.channels_enabled,
+            channels: (shown.length > 0 ? shown : channels).map((channel) => channel.channel),
+            ranges: {
+                screen: frame
+                    ? { start: frame.startTime, end: frame.endTime }
+                    : { start: newest - scope.windowSec * 1000, end: newest },
+                capture: last && { start: last.startTime, end: last.endTime }
+            },
             job: new ExportJob()
         };
     }
 
-    /** Closes the export form, cancelling a running download first; nothing is saved. */
+    /** Closes the download dialog, cancelling a running download first; nothing is saved. */
     function closeExportModal() {
         exportDialog?.job.cancel();
         exportDialog = null;
+    }
+
+    /**
+     * Runs a change of the shared settings and asks for fresh snapshots, so the plot
+     * follows at once even when no data arrives.
+     *
+     * @param change - The change, on the feed's scope.
+     */
+    function act(change: () => void) {
+        change();
+        feed?.invalidate();
+    }
+
+    /**
+     * Turns autoscale of one row of the plot on or off. Turning it off starts the
+     * limits from the range on screen (see `seedManualYLimits`), so the plot does not jump.
+     *
+     * @param target - Entry of {@link yTargets}.
+     * @param auto - New checkbox state.
+     */
+    function setAutoY(target: (typeof yTargets)[number], auto: boolean) {
+        const range: YRange | null = auto
+            ? null
+            : seedManualYLimits(plot?.getDisplayedYRange(target.channel.channel) ?? null, { min: -1, max: 1 });
+        for (const view of target.views) view.yRange = range;
+    }
+
+    /**
+     * Applies a typed Y limit to one row of the plot; a rejected value is put back
+     * into the input.
+     *
+     * @param target - Entry of {@link yTargets}.
+     * @param field - Limit being edited.
+     * @param input - The input element.
+     */
+    function commitYLimit(target: (typeof yTargets)[number], field: keyof YRange, input: HTMLInputElement) {
+        const [first, ...rest] = target.views;
+        const restore = first.commitYLimit(field, input.value);
+        if (restore !== null) input.value = restore;
+        else for (const view of rest) view.yRange = first.yRange;
+    }
+
+    /**
+     * Keyboard shortcuts of the page: R, N and S choose the mode, A arms, and the
+     * digits 1 to 9 tick or untick the channel at that place in the rail. Ignored
+     * while typing in a field, with a modifier key, and while the dialog is open.
+     *
+     * @param event - `keydown` on the window.
+     */
+    function onKey(event: KeyboardEvent) {
+        if (!scope || exportDialog || event.ctrlKey || event.metaKey || event.altKey) return;
+        if (event.target instanceof Element && event.target.closest("input:not([type=checkbox]), select, textarea, [contenteditable]")) return;
+        const key = event.key.toLowerCase();
+        const mode = MODES.find((entry) => entry.key === key)?.mode;
+        const channel = /^[1-9]$/.test(key) ? channels[Number(key) - 1] : undefined;
+        if (mode) act(() => scope.setMode(mode));
+        else if (key === "a" && scope.mode === "trigger_single") act(() => scope.arm());
+        else if (channel) togglePlotChannel(channel.channel, !selectedPlotChannels.has(channel.channel));
     }
 
     // Decoding and redraws run on animation frames. Browsers pause animation frames in
@@ -273,7 +427,7 @@
 
 <!--
 @component
-Live plot page for one LabJack, with a form to download archived data as CSV.
+Live plot page for one LabJack, with a dialog to download archived data as CSV.
 
 URL: `/labjacks/plots/[asset_number]?key=<kv key>`
 - `asset_number`: the config's `asset_number`. If it is not a non-negative integer,
@@ -285,222 +439,321 @@ URL: `/labjacks/plots/[asset_number]?key=<kv key>`
   the page starts from that copy and checks it against KV meanwhile. The page writes
   nothing to KV.
 
+Layout: a header (back, name, scan rate and input range, the connection as one word,
+camera, Download), a rail with one row per enabled channel (tick, colour, name, latest
+value), one toolbar, one plot (`ScopePlot`) and a tile per shown channel.
+
 Uses the session's shared connection to central NATS (`sharedConnection` in
-`$lib/config-store`) and never closes it; leaving the page only unsubscribes. Shows an
-error without login data. If the connection closes, the banner's Reconnect opens a new
-one and subscribes again from the config in memory, keeping every channel's settings.
+`$lib/config-store`) and never closes it; leaving the page only unsubscribes. If the
+connection closes, the header reads Offline and Reconnect opens a new one and
+subscribes again from the config in memory, keeping the screen's settings.
 
-Live data (`LiveFeed` in `$lib/plot/live-feed.svelte`): subscribes only to the channels selected for plotting (two at first, at most
-`PUBLIC_MAX_PLOT_CHANNELS` or two), one
-subject each, built by `liveLabJackChannelSubject`:
-`avenars.<site>.<box>.<source>.live.chNN` for structured configs or
-`<root>.<asset>.data.chNN` for legacy ones. Selecting a channel subscribes it and
-starts a fresh trace; deselecting unsubscribes it and drops its buffer. Each message
-is a FlatBuffer `Scan`. Every message is queued
-(bounded; overflow drops the oldest and is shown in Data Statistics). On each
-animation frame the feed decodes queued messages in order, within a time budget
-(what does not fit waits, in order, for the next frame; a 1 s timer takes over in
-background tabs), applies the channel's calibration and, when the config has noise
-filters for the channel, runs the causal filters (`$lib/plot/live-filter`; the
-channel card switches between filtered and raw values), appends
-to a rolling buffer sorted by sample time (NaN and missing time become gaps; duplicates
-are skipped), runs the trigger logic and, at most about 30 times a second, copies the buffers into
-reactive state. Each channel can run in Free Run, Trigger Normal or Trigger Single.
+Live data (`LiveFeed` in `$lib/plot/live-feed.svelte`): subscribes only to the ticked
+channels (two at first, at most `PUBLIC_MAX_PLOT_CHANNELS` or two), one subject each,
+built by `liveLabJackChannelSubject`. Ticking a channel subscribes it and starts a
+fresh trace; unticking unsubscribes it and drops its buffer. On each animation frame
+the feed decodes queued `Scan` messages in order within a time budget (a 1 s timer
+takes over in background tabs), applies calibration and the channel's noise filters,
+appends to a rolling buffer and runs the shared trigger.
 
-Camera: when the server sets `PUBLIC_CAMERA=1`, a camera chip follows the channel chips.
-Turning it on shows `CameraView` (loaded on demand) in a column beside the plots that
-stays in view while scrolling, above them on narrow screens, or centred on its own when
-no channel is selected; it streams `/camera`
-only while shown and the tab is visible.
-Hands off to one `RealTimePlot` per selected channel, passing the live snapshot, the
-frozen trigger capture, axis settings and trigger state.
+Acquisition (`Scope` in `$lib/plot/scope.svelte`): mode (Run, Normal, Single), time
+window and trigger (source channel, edge, level, position) are one setting for the
+screen. The trigger fires on the source only and the capture window is cut out of
+every shown channel, so all traces share a time axis with 0 at the trigger. The level
+and position are also lines on the plot whose tags can be dragged.
 
-Export: `ExportDialog` holds the form and an `ExportJob` (`$lib/plot/export-job.svelte`)
-runs the export on a connection of its own: it sends an `ExportRequestPayload` to
-`<root>.<site>.<box>.<source>.export.request`, and `downloadExportViaNats` streams the
-CSV in chunks and acknowledges each one. Each chunk is written to the file chosen in
-the save dialog before it is acknowledged, or, without a save dialog, the result is
-saved through a temporary download link. The form defaults to
-the plotted channels and the last two minutes, takes times to the second in the
-browser's time zone (shown in the form, with the UTC range sent), and Cancel Download
-aborts a running export: no more chunks are read or acknowledged, the reply
-subscription is released and nothing is saved. When the exporter found no samples for
-some channels, the dialog stays open after the download and names them.
+Keyboard: R, N, S choose the mode, A arms in Single, 1 to 9 tick or untick a channel.
+
+Camera: when the server sets `PUBLIC_CAMERA=1`, the header's camera button shows
+`CameraView` (loaded on demand) beside the plot, above it on narrow screens; it
+streams `/camera` only while shown and the tab is visible.
+
+Download: `ExportDialog` holds the form and an `ExportJob`
+(`$lib/plot/export-job.svelte`) runs the export on a connection of its own. The dialog
+opens with the range the plot shows and the shown channels.
 -->
 <svelte:head>
-    <title>Real-time Plots - LabJack {assetNumber} - Avena-RS</title>
+    <title>{labjackConfig?.labjack_name ?? `LabJack ${assetNumber}`} · Plots</title>
 </svelte:head>
 
-<div class="min-h-screen bg-base-300">
-    <!-- Header -->
-    <div class="navbar bg-base-100 shadow-xl border-b border-base-200">
-        <div class="flex-1">
-            <div class="flex items-center">
-                <a
-                    href="/labjacks"
-                    class="btn btn-ghost btn-circle mr-4"
-                    title="Back to LabJacks"
-                    aria-label="Back to LabJacks"
-                >
-                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
-                    </svg>
-                </a>
-                <div class="avatar placeholder mr-4">
-                    <div class="flex items-center justify-center">
-                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-12 h-12">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>
-                        </svg>
-                    </div>
-                </div>
-                <div>
-                    <h1 class="text-2xl font-bold text-base-content">Real-time Plots</h1>
-                    <p class="text-base-content/70 text-sm">
-                        {#if labjackConfig}
-                            {labjackConfig.labjack_name} (Asset #{labjackConfig.asset_number})
-                        {:else if loading}
-                            Loading...
-                        {:else}
-                            No LabJack loaded
-                        {/if}
-                    </p>
-                </div>
-            </div>
-        </div>
-        <div class="flex-none">
-            <!-- Connection status, following the NATS client's status events. -->
-            <div class="flex items-center mr-4">
-                <div class="w-2 h-2 rounded-full mr-2 {connectionDotClass(connectionState)}"></div>
-                <span class="text-base-content text-sm">
-                    {connectionLabel(connectionState)}
+<svelte:window onkeydown={onKey} />
+
+<div class="min-h-screen bg-base-300 text-base-content">
+    <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line py-2.5 pl-2 pr-4">
+        <div class="flex items-center gap-1">
+            <a href="/labjacks" class="btn-icon text-muted" aria-label="Back to devices">
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4L6 9l5 5"/></svg>
+            </a>
+            <h1 class="mr-4 text-lg font-semibold">{labjackConfig?.labjack_name ?? `LabJack ${assetNumber}`}</h1>
+            {#if labjackConfig}
+                <span class="num text-[13px] text-muted">
+                    {labjackConfig.sensor_settings.scan_rate_hz} Hz · ±{inputRangeVolts(labjackConfig.sensor_settings.gains)} V
                 </span>
-            </div>
+            {/if}
         </div>
-    </div>
+        <div class="flex flex-wrap items-center gap-2">
+            <span id="connection-state" class="mr-2 flex items-center gap-2 text-[13px] {connectionColorClass(connectionState)}" role="status">
+                <span class="h-2 w-2 rounded-full bg-current"></span>{connectionLabel(connectionState)}
+            </span>
+            {#if labjackConfig && !loading && !error && connectionState === "disconnected"}
+                <button id="reconnect" type="button" class="btn-line" title={feed?.lostReason} onclick={reconnect}>Reconnect</button>
+            {/if}
+            {#if cameraAvailable}
+                <button
+                    id="camera-toggle"
+                    type="button"
+                    class="btn-icon border border-edge {showCamera ? 'bg-secondary text-base-content' : ''}"
+                    aria-label="Camera"
+                    aria-pressed={showCamera}
+                    onclick={() => (showCamera = !showCamera)}
+                >
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="10" height="8" rx="1.5"/><path d="M12 8l4-2v6l-4-2"/></svg>
+                </button>
+            {/if}
+            <button id="download-open" type="button" class="btn-main" onclick={openExportModal} disabled={connectionState !== "connected"}>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 8L9 11.5 12.5 8M3 14.5h12"/></svg>
+                Download
+            </button>
+        </div>
+    </header>
 
-    <!-- Main Content -->
-    <div class="{showCamera ? 'max-w-screen-2xl' : 'max-w-7xl'} mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        <!-- Error Message -->
-        {#if error}
-            <div class="alert alert-error mb-6">
-                <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
-                    <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/>
-                </svg>
-                <span>{error}</span>
-                {#if errorAction === "retry"}
-                    <div>
-                        <button
-                            onclick={loadLabJackConfig}
-                            class="btn btn-sm btn-error"
-                        >
-                            Retry
-                        </button>
+    {#if error}
+        <p class="flex flex-wrap items-center gap-3 px-5 py-3 text-sm text-error" role="alert">
+            {error}
+            {#if errorAction === "retry"}
+                <button type="button" class="btn-line" onclick={loadLabJackConfig}>Retry</button>
+            {:else}
+                <a href="/" class="btn-line">Log in</a>
+            {/if}
+        </p>
+    {/if}
+
+    {#if feed && scope && !loading}
+        <div class="flex flex-wrap">
+            <nav aria-label="Channels" class="flex max-w-full flex-[1_1_220px] flex-col gap-0.5 border-r border-line px-3 py-4">
+                {#each channels as channel (channel.channel)}
+                    {@const view = feed.views.get(channel.channel)}
+                    {@const ticked = selectedPlotChannels.has(channel.channel)}
+                    <label
+                        class="grid min-h-11 cursor-pointer grid-cols-[20px_10px_minmax(0,1fr)_auto] items-center gap-2.5 rounded-lg px-2 text-sm {ticked ? 'bg-base-100' : 'text-muted'}"
+                        title={streamProblemText(channel.channel, view?.streamStatus)}
+                    >
+                        <input
+                            type="checkbox"
+                            data-channel={channel.channel}
+                            class="h-4 w-4 accent-primary"
+                            checked={ticked}
+                            disabled={!ticked && selectedPlotChannels.size >= maxPlotChannels}
+                            onchange={(event) => togglePlotChannel(channel.channel, event.currentTarget.checked)}
+                        />
+                        <span
+                            class="h-2.5 w-2.5 rounded-full border-[1.5px]"
+                            style:border-color="var({channel.colorVar})"
+                            style:background={ticked ? `var(${channel.colorVar})` : "transparent"}
+                        ></span>
+                        <span class="truncate">{channel.name}</span>
+                        {#if ticked && view?.latest != null}
+                            <span class="num text-[13px] text-soft">{view.latest.toFixed(3)} <span class="text-muted">{channel.unit}</span></span>
+                        {/if}
+                    </label>
+                {/each}
+            </nav>
+
+            <main class="flex min-w-0 flex-[999_1_560px] flex-col gap-3.5 px-5 pb-6 pt-4">
+                <div class="flex flex-wrap items-center gap-x-5 gap-y-2.5">
+                    <div role="group" aria-label="Mode" class="seg">
+                        {#each MODES as entry}
+                            <button
+                                type="button"
+                                data-mode={entry.mode}
+                                aria-pressed={scope.mode === entry.mode}
+                                aria-keyshortcuts={entry.key}
+                                onclick={() => act(() => scope.setMode(entry.mode))}
+                            >{entry.label}</button>
+                        {/each}
                     </div>
-                {:else}
-                    <div>
-                        <a href="/" class="btn btn-sm btn-error">Log in</a>
+                    <div role="group" aria-label="Time window" class="seg num">
+                        {#each WINDOW_PRESETS_SEC as seconds}
+                            <button
+                                type="button"
+                                data-window={seconds}
+                                aria-pressed={scope.windowSec === seconds}
+                                disabled={!windowSupported(feed.config.sensor_settings.scan_rate_hz, seconds)}
+                                class="disabled:opacity-40"
+                                onclick={() => act(() => scope.setWindow(seconds))}
+                            >{seconds} s</button>
+                        {/each}
                     </div>
-                {/if}
-            </div>
-        {/if}
-
-        <!-- Lost connection banner -->
-        {#if labjackConfig && !loading && (connectionState === "reconnecting" || (connectionState === "disconnected" && !error))}
-            <ConnectionBanner state={connectionState} reason={feed?.lostReason ?? ""} onreconnect={reconnect} />
-        {/if}
-
-        <!-- Loading State -->
-        {#if loading}
-            <div class="flex justify-center items-center py-12">
-                <span class="loading loading-spinner loading-lg text-warning"></span>
-                <span class="ml-4 text-lg text-base-content">Loading LabJack configuration...</span>
-            </div>
-        {:else if feed && labjackConfig}
-            <div class="card bg-base-100 shadow-xl mb-6">
-                <div class="card-body gap-4 md:flex-row md:items-start">
-                    <div class="flex min-w-0 flex-1 flex-wrap gap-3">
-                        {#each labjackConfig.sensor_settings.channels_enabled as channel}
-                            {@const isSelected = selectedPlotChannels.has(channel)}
-                            {@const disableUnchecked = !isSelected && selectedPlotChannels.size >= maxPlotChannels}
-                            <label class="label cursor-pointer gap-2 border border-base-300 rounded-lg px-3 py-2">
+                    {#if triggerMode}
+                        <div class="flex flex-wrap items-center gap-2">
+                            <select
+                                id="trigger-source"
+                                class="field"
+                                aria-label="Trigger source"
+                                value={scope.source}
+                                onchange={(event) => act(() => scope.setSource(Number(event.currentTarget.value)))}
+                            >
+                                {#each shown as channel}
+                                    <option value={channel.channel}>{channel.name}</option>
+                                {/each}
+                            </select>
+                            <button
+                                id="trigger-edge"
+                                type="button"
+                                class="btn-icon border border-edge bg-base-100 text-primary"
+                                aria-label="Edge: {scope.trigger.type}"
+                                onclick={() => scope.setEdge(scope.trigger.type === "rising" ? "falling" : "rising")}
+                            >
+                                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class={scope.trigger.type === "falling" ? "-scale-y-100" : ""}><path d="M3 15h5V5h9"/><path d="M5.5 11.5L8 9l2.5 2.5"/></svg>
+                            </button>
+                            <label class="field flex items-center gap-1.5 bg-base-100 focus-within:border-primary">
                                 <input
-                                    type="checkbox"
-                                    class="checkbox checkbox-primary checkbox-sm"
-                                    checked={isSelected}
-                                    disabled={disableUnchecked}
-                                    onchange={(e) => {
-                                        if (e.target instanceof HTMLInputElement) {
-                                            togglePlotChannel(channel, e.target.checked);
-                                        }
+                                    id="trigger-level"
+                                    type="number"
+                                    step="any"
+                                    class="num w-[4.5rem] bg-transparent text-right text-primary outline-none"
+                                    aria-label="Trigger level in {source?.unit ?? 'V'}"
+                                    value={scope.trigger.level}
+                                    onchange={(event) => {
+                                        const restore = scope.commitLevel(event.currentTarget.value);
+                                        if (restore !== null) event.currentTarget.value = restore;
                                     }}
                                 />
-                                <span class="label-text">Channel {channel}</span>
+                                <span class="text-[13px] text-muted">{source?.unit ?? "V"}</span>
                             </label>
-                        {/each}
-                        {#if cameraAvailable}
-                            <label class="label cursor-pointer gap-2 border border-base-300 rounded-lg px-3 py-2" title="Camera">
+                            <label class="field flex items-center gap-1.5 bg-base-100 focus-within:border-primary">
                                 <input
-                                    type="checkbox"
-                                    class="checkbox checkbox-primary checkbox-sm"
-                                    aria-label="Camera"
-                                    bind:checked={showCamera}
+                                    id="trigger-position"
+                                    type="number"
+                                    min="0"
+                                    max="95"
+                                    step="1"
+                                    class="num w-10 bg-transparent text-right outline-none"
+                                    aria-label="Trigger position in % of the window"
+                                    value={scope.trigger.preTriggerPercent}
+                                    onchange={(event) => {
+                                        scope.setPosition(Number(event.currentTarget.value));
+                                        event.currentTarget.value = String(scope.trigger.preTriggerPercent);
+                                    }}
                                 />
-                                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true">
-                                    <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 10.5l4.72-4.72a.75.75 0 011.28.53v11.38a.75.75 0 01-1.28.53l-4.72-4.72M4.5 18.75h9a2.25 2.25 0 002.25-2.25v-9a2.25 2.25 0 00-2.25-2.25h-9A2.25 2.25 0 002.25 7.5v9a2.25 2.25 0 002.25 2.25z"/>
-                                </svg>
+                                <span class="text-[13px] text-muted">%</span>
                             </label>
+                        </div>
+                        <div class="flex-1"></div>
+                        <span id="scope-status" class="num text-[13px] text-soft" role="status">
+                            {scopeStatusText(scope.status, scope.frame?.triggerTime)}
+                        </span>
+                        {#if scope.mode === "trigger_single"}
+                            <button
+                                id="scope-arm"
+                                type="button"
+                                class="btn-line border-primary font-semibold text-primary"
+                                aria-keyshortcuts="a"
+                                onclick={() => act(() => scope.arm())}
+                            >Arm</button>
                         {/if}
-                    </div>
-                    <button
-                        class="btn btn-warning shrink-0 self-start"
-                        onclick={openExportModal}
-                        disabled={connectionState !== "connected"}
-                    >
-                        Download Historical Data
-                    </button>
+                    {/if}
                 </div>
-            </div>
 
-
-            <div class={showCamera && renderableChannels.length ? "grid items-start gap-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" : ""}>
-                <!-- Channel cards: controls and plot for each selected channel -->
-                <div class="space-y-6">
-                    {#each renderableChannels as channel (channel)}
-                        {@const view = feed.views.get(channel)}
-                        {#if view}
-                            <ChannelCard
-                                {view}
-                                dataFormat={labjackConfig.sensor_settings.data_formats[labjackConfig.sensor_settings.channels_enabled.indexOf(channel)]}
-                                unitInfo={channelUnitInfo(labjackConfig.sensor_settings, channel)}
-                                onchange={() => feed?.invalidate()}
+                <div class={showCamera ? "grid items-start gap-3.5 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" : ""}>
+                    {#if series.length > 0}
+                        <section class="panel min-w-0 px-3.5 pb-1.5 pt-3" aria-label="Plot">
+                            <ScopePlot
+                                bind:this={plot}
+                                {series}
+                                {axis}
+                                {stacked}
+                                trigger={triggerMode && scope.source !== null
+                                    ? { channel: scope.source, level: scope.trigger.level, position: scope.trigger.preTriggerPercent }
+                                    : null}
+                                resetKey="{scope.windowSec}|{scope.showFiltered}"
+                                onlevel={(level) => scope.setLevel(level)}
+                                onposition={(percent) => scope.setPosition(percent)}
                             />
-                        {/if}
-                    {/each}
+                        </section>
+                    {/if}
+                    {#if showCamera}
+                        <div class="order-first xl:order-none">
+                            {#await import("$lib/components/CameraView.svelte") then { default: CameraView }}
+                                <CameraView src="/camera" />
+                            {/await}
+                        </div>
+                    {/if}
                 </div>
-                {#if showCamera}
-                    <div class={renderableChannels.length ? "order-first lg:order-none lg:sticky lg:top-6" : "mx-auto max-w-4xl"}>
-                        {#await import("$lib/components/CameraView.svelte") then { default: CameraView }}
-                            <CameraView src="/camera" />
-                        {/await}
+
+                {#if series.length > 0}
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex flex-wrap items-center gap-3">
+                            {#if shown.some((channel) => channel.view.filter)}
+                                <div role="group" aria-label="Values" class="seg">
+                                    <button type="button" data-values="filtered" aria-pressed={scope.showFiltered} onclick={() => act(() => scope.setShowFiltered(true))}>Filtered</button>
+                                    <button type="button" data-values="raw" aria-pressed={!scope.showFiltered} onclick={() => act(() => scope.setShowFiltered(false))}>Raw</button>
+                                </div>
+                            {/if}
+                            <details id="y-scale" class="relative">
+                                <summary class="btn-line cursor-pointer list-none">Y scale</summary>
+                                <div class="panel absolute bottom-full left-0 z-20 mb-2 flex w-max max-w-[calc(100vw-2.5rem)] flex-col gap-2 p-3">
+                                    {#each yTargets as target (target.channel.channel)}
+                                        {@const range = target.views[0].yRange}
+                                        {@const label = stacked ? target.channel.name : "Y"}
+                                        <div class="flex flex-wrap items-center gap-2 text-sm">
+                                            {#if stacked}
+                                                <span class="h-2 w-2 rounded-full" style:background="var({target.channel.colorVar})"></span>
+                                                <span class="w-16 truncate">{target.channel.name}</span>
+                                            {/if}
+                                            <label class="flex min-h-11 cursor-pointer items-center gap-2">
+                                                <input
+                                                    type="checkbox"
+                                                    class="h-4 w-4 accent-primary"
+                                                    checked={!range}
+                                                    onchange={(event) => setAutoY(target, event.currentTarget.checked)}
+                                                />
+                                                Auto
+                                            </label>
+                                            {#each ["min", "max"] as const as field}
+                                                <input
+                                                    type="number"
+                                                    step="any"
+                                                    data-y={field}
+                                                    class="field num w-24 text-right disabled:opacity-40"
+                                                    aria-label="{label} {field} in {target.channel.unit}"
+                                                    placeholder={field}
+                                                    value={range?.[field] ?? ""}
+                                                    disabled={!range}
+                                                    onchange={(event) => commitYLimit(target, field, event.currentTarget)}
+                                                />
+                                            {/each}
+                                            <span class="text-[13px] text-muted">{target.channel.unit}</span>
+                                        </div>
+                                    {/each}
+                                </div>
+                            </details>
+                        </div>
+                        <div role="group" aria-label="Layout" class="seg">
+                            <button type="button" data-layout="overlay" aria-pressed={!stacked} disabled={mixedUnits} class="disabled:opacity-40" onclick={() => (stackedChosen = false)}>Overlay</button>
+                            <button type="button" data-layout="stacked" aria-pressed={stacked} onclick={() => (stackedChosen = true)}>Stacked</button>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-3">
+                        {#each tiles as tile (tile.channel)}
+                            <div class="panel flex flex-col gap-1.5 px-4 py-3.5" data-tile={tile.channel}>
+                                <span class="flex items-center gap-2 text-[13px] text-muted">
+                                    <span class="h-2 w-2 rounded-full" style:background="var({tile.colorVar})"></span>
+                                    {tile.name} {triggerMode ? "peak" : "min / max"}
+                                </span>
+                                <span class="num text-[22px]">{tile.text}<span class="text-[13px] text-muted"> {tile.unit}</span></span>
+                            </div>
+                        {/each}
                     </div>
                 {/if}
-            </div>
-
-            <div class="mt-6">
-                <StatsPanel
-                    config={labjackConfig}
-                    {assetNumber}
-                    channels={renderableChannels}
-                    views={feed.views}
-                    {connectionState}
-                />
-            </div>
-        {/if}
-    </div>
+            </main>
+        </div>
+    {/if}
 
     <!--
-        Outside the loading and config blocks, so a reload of the config does not close
-        the dialog or hide a running export.
+        Outside the config block, so a reload of the config does not close the dialog
+        or hide a running export.
     -->
     {#if exportDialog}
         <ExportDialog {...exportDialog} onclose={closeExportModal} />

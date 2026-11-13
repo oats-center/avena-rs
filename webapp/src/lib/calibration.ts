@@ -41,6 +41,10 @@ export type CalibrationSpec =
       b: number;
       /** Unit the formula converts to, e.g. `kPa` or `µε`. */
       unit?: string;
+      /** Geophone natural frequency, Hz. Kept for response correction; not applied. */
+      f0?: number;
+      /** Geophone damping ratio. Kept for response correction; not applied. */
+      damping?: number;
     }
   /** Applies `coeffs[i] * raw ** i` and sums each term. */
   | {
@@ -88,7 +92,9 @@ function toFiniteNumber(value: unknown): number | undefined {
  *
  * - Missing input or a non-string `type`: identity.
  * - `linear`: `a` and `b` are kept if they are finite numbers or numeric strings
- *   (stored back as numbers), otherwise `a` becomes 1 and `b` becomes 0.
+ *   (stored back as numbers), otherwise `a` becomes 1 and `b` becomes 0. `f0` and
+ *   `damping` are kept when they are finite numbers and left out otherwise. The Rust
+ *   reader ignores them.
  * - `polynomial`: coefficients that are finite numbers or numeric strings are kept as
  *   numbers and the rest dropped. An empty list stays empty and, as in Rust, evaluates
  *   to 0. A missing or non-array `coeffs` becomes `[0, 1]`, the identity polynomial.
@@ -123,11 +129,15 @@ export function normalizeCalibration(
   if (unit) extras.unit = unit;
 
   if (raw.type === "linear") {
+    const f0 = toFiniteNumber(raw.f0);
+    const damping = toFiniteNumber(raw.damping);
     return {
       ...extras,
       type: "linear",
       a: toFiniteNumber(raw.a) ?? 1,
       b: toFiniteNumber(raw.b) ?? 0,
+      ...(f0 !== undefined && { f0 }),
+      ...(damping !== undefined && { damping }),
     };
   }
 

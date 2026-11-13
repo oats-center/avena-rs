@@ -136,20 +136,46 @@ describe('LiveFeed', () => {
         expect(feed.views.get(0)!.live.stats.messages).toBe(1);
     });
 
-    it('keeps the settings of the views it is given', () => {
+    it('keeps the views and the scope of the feed it replaces', () => {
         const first = new LiveFeed(fakeService().service, config);
+        first.select(new Set([0, 1]));
         const view = first.views.get(1)!;
-        view.setMode('trigger_normal');
-        view.commitTriggerLevel('2.5');
-        view.updateAxis({ xWindowSec: 4 });
+        view.yRange = { min: -2, max: 2 };
+        first.scope.setMode('trigger_normal');
+        first.scope.commitLevel('2.5');
+        first.scope.setWindow(5);
         first.close();
 
-        const second = new LiveFeed(fakeService().service, config, first.views);
+        const second = new LiveFeed(fakeService().service, config, first);
         second.select(new Set([1]));
         expect(second.views.get(1)).toBe(view);
-        expect(view.mode).toBe('trigger_normal');
-        expect(view.trigger.level).toBe(2.5);
-        expect(view.axis.xWindowSec).toBe(4);
+        expect(second.scope).toBe(first.scope);
+        expect(second.scope.mode).toBe('trigger_normal');
+        expect(second.scope.trigger.level).toBe(2.5);
+        expect(second.scope.windowSec).toBe(5);
+        expect(second.scope.shown).toEqual([1]);
+        expect(second.scope.source).toBe(1);
+    });
+
+    it('runs the shared trigger on decoded data and publishes one capture for all channels', async () => {
+        const fake = fakeService();
+        const feed = new LiveFeed(fake.service, config);
+        feed.select(new Set([0, 1]));
+        expect(feed.scope.windowSec).toBe(1);
+        feed.scope.setWindow(0.1);
+        feed.scope.setMode('trigger_single');
+        // A step from -1 to 1 after 100 ms, on both channels.
+        const streams = [0, 1].map(() => new FakeStreamer(1000, 10, undefined, (k) => (k < 100 ? -1 : 1)));
+        for (let i = 0; i < 30; i++) {
+            for (const channel of [0, 1]) fake.subscriptions[channel].sub.push({ data: streams[channel].nextBatch().payload });
+        }
+        await settle();
+        feed.pump(1000);
+        expect(feed.scope.status).toBe('held');
+        const frame = feed.scope.frame!;
+        expect(frame.data.get(0)).toHaveLength(101);
+        expect(frame.data.get(1)!.map((point) => point.timestamp)).toEqual(frame.data.get(0)!.map((point) => point.timestamp));
+        expect(feed.views.get(1)!.latest).toBe(1);
     });
 
     it('follows the connection state and reports a lost connection, but not its own close', async () => {

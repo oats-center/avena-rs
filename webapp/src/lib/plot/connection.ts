@@ -43,37 +43,27 @@ export function nextConnectionState(current: LiveConnectionState, statusType: st
 }
 
 /**
- * Text of the connection badges.
+ * The one word shown for the connection state in the header.
  *
  * @param state - Connection state.
+ * @returns `Live`, `Connecting`, `Reconnecting` or `Offline`.
  */
 export function connectionLabel(state: LiveConnectionState): string {
     switch (state) {
-        case 'connected': return 'Connected';
-        case 'connecting': return 'Connecting...';
-        case 'reconnecting': return 'Reconnecting...';
-        default: return 'Disconnected';
+        case 'connected': return 'Live';
+        case 'connecting': return 'Connecting';
+        case 'reconnecting': return 'Reconnecting';
+        default: return 'Offline';
     }
 }
 
 /**
- * Color class of the connection dot in the header.
+ * Text colour class of the connection word and its dot.
  *
  * @param state - Connection state.
  */
-export function connectionDotClass(state: LiveConnectionState): string {
-    if (state === 'connected') return 'bg-success';
-    if (state === 'disconnected') return 'bg-error';
-    return 'bg-warning';
-}
-
-/**
- * DaisyUI badge class of the connection state in Data Statistics.
- *
- * @param state - Connection state.
- */
-export function connectionBadgeClass(state: LiveConnectionState): string {
-    if (state === 'connected') return 'badge-success';
-    if (state === 'disconnected') return 'badge-error';
-    return 'badge-warning';
+export function connectionColorClass(state: LiveConnectionState): string {
+    if (state === 'connected') return 'text-success';
+    if (state === 'disconnected') return 'text-error';
+    return 'text-warning';
 }

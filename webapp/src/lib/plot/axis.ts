@@ -6,14 +6,12 @@
  * @module
  */
 
-/** The axis limits a user can type on the plot page. */
-export interface AxisLimits {
-    /** Lower Y limit used when autoscale is off. */
-    yMin: number;
-    /** Upper Y limit used when autoscale is off. */
-    yMax: number;
-    /** Width of the X axis in seconds. */
-    xWindowSec: number;
+/** Manual limits of a value axis. */
+export interface YRange {
+    /** Lower limit. */
+    min: number;
+    /** Upper limit, above `min`. */
+    max: number;
 }
 
 /**
@@ -31,40 +29,23 @@ export function parseFiniteInput(text: string): number | null {
     return Number.isFinite(value) ? value : null;
 }
 
-/** Result of {@link applyAxisLimitInput}. */
-export type AxisLimitResult =
-    | { ok: true; limits: AxisLimits }
-    | { ok: false; error: string };
-
 /**
- * Checks a typed axis limit against the other limits.
+ * Applies a typed Y limit to a range.
  *
- * Any finite Y value is accepted, including 0, as long as Y Min stays below Y Max.
- * The X window must be above 0.
+ * Any finite number is accepted, including 0, as long as the minimum stays below the
+ * maximum.
  *
- * @param current - Limits in use.
+ * @param current - Range in use.
  * @param field - Limit being edited.
  * @param text - Text typed in the input.
- * @returns The new limits, or an error message; on error the caller keeps `current`
- *   and shows its value in the input again.
+ * @returns The new range, or `null` when the text is rejected; the caller then keeps
+ *   `current` and shows its value in the input again.
  */
-export function applyAxisLimitInput(
-    current: AxisLimits,
-    field: keyof AxisLimits,
-    text: string
-): AxisLimitResult {
+export function applyYLimitInput(current: YRange, field: keyof YRange, text: string): YRange | null {
     const value = parseFiniteInput(text);
-    if (value === null) {
-        return { ok: false, error: "Enter a number." };
-    }
+    if (value === null) return null;
     const next = { ...current, [field]: value };
-    if (field === "xWindowSec" && !(value > 0)) {
-        return { ok: false, error: "X Window must be greater than 0 s." };
-    }
-    if ((field === "yMin" || field === "yMax") && !(next.yMin < next.yMax)) {
-        return { ok: false, error: "Y Min must be less than Y Max." };
-    }
-    return { ok: true, limits: next };
+    return next.min < next.max ? next : null;
 }
 
 /**
@@ -77,26 +58,26 @@ export function applyAxisLimitInput(
  *
  * @param shown - Y range of the last drawn frame, or `null` when nothing was drawn.
  * @param current - Limits in use; kept when there is no usable range.
- * @returns The new `yMin` and `yMax`, with `yMin < yMax`.
+ * @returns The new range, with `min < max`.
  *
  * @example
  * ```ts
- * seedManualYLimits({ low: -2, high: 2 }, { yMin: -1, yMax: 1 });              // { yMin: -2, yMax: 2 }
- * seedManualYLimits({ low: 0.12345, high: 0.30001 }, { yMin: -1, yMax: 1 });   // { yMin: 0.123, yMax: 0.301 }
+ * seedManualYLimits({ low: -2, high: 2 }, { min: -1, max: 1 });              // { min: -2, max: 2 }
+ * seedManualYLimits({ low: 0.12345, high: 0.30001 }, { min: -1, max: 1 });   // { min: 0.123, max: 0.301 }
  * ```
  */
 export function seedManualYLimits(
     shown: { low: number; high: number } | null,
-    current: { yMin: number; yMax: number }
-): { yMin: number; yMax: number } {
+    current: YRange
+): YRange {
     if (!shown || !Number.isFinite(shown.low) || !Number.isFinite(shown.high) || !(shown.low < shown.high)) {
-        return { yMin: current.yMin, yMax: current.yMax };
+        return current;
     }
     const span = shown.high - shown.low;
     const decimals = Math.min(6, Math.max(0, Math.ceil(-Math.log10(span)) + 2));
     const factor = Math.pow(10, decimals);
     // Round away from the range, but ignore floating point noise just past a step.
-    const yMin = Number((Math.floor(shown.low * factor + 1e-9) / factor).toFixed(decimals));
-    const yMax = Number((Math.ceil(shown.high * factor - 1e-9) / factor).toFixed(decimals));
-    return yMin < yMax ? { yMin, yMax } : { yMin: current.yMin, yMax: current.yMax };
+    const min = Number((Math.floor(shown.low * factor + 1e-9) / factor).toFixed(decimals));
+    const max = Number((Math.ceil(shown.high * factor - 1e-9) / factor).toFixed(decimals));
+    return min < max ? { min, max } : current;
 }

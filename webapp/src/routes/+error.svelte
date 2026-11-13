@@ -10,29 +10,22 @@
 <!--
 @component
 Error page for every route, shown by SvelteKit for unknown URLs (404) and for errors
-thrown while loading a page. Shows the status code, a short message and links back to
-the login page and the LabJack list. It makes no NATS calls.
+thrown while loading a page. Shows the status code, a short heading, the error's message
+when it has one, and links to the device list and the login page. It makes no NATS calls.
 -->
 <svelte:head>
-    <title>{page.status} {heading} - Avena-RS</title>
+    <title>{page.status} {heading} - Avena</title>
 </svelte:head>
 
-<div class="min-h-screen bg-base-300 flex items-center justify-center p-4">
-    <div class="card bg-base-100 shadow-2xl w-full max-w-md">
-        <div class="card-body items-center text-center">
-            <p class="text-6xl font-bold text-warning">{page.status}</p>
-            <h1 class="card-title text-2xl mt-2">{heading}</h1>
-            {#if page.error?.message && page.error.message !== "Not Found"}
-                <p class="text-base-content/70 break-words">{page.error.message}</p>
-            {:else if page.status === 404}
-                <p class="text-base-content/70">
-                    There is no page at <span class="font-mono">{page.url.pathname}</span>.
-                </p>
-            {/if}
-            <div class="card-actions mt-6">
-                <a href="/labjacks" class="btn btn-outline">LabJacks</a>
-                <a href="/" class="btn btn-warning">Go to login</a>
-            </div>
+<div class="flex min-h-screen items-center justify-center bg-base-300 px-4 py-8 text-base-content">
+    <div class="flex w-full max-w-[380px] flex-col gap-5">
+        <h1 class="text-[22px] font-semibold tracking-tight"><span class="num text-primary">{page.status}</span> {heading}</h1>
+        {#if page.error?.message && page.error.message !== "Not Found"}
+            <p class="break-words text-sm text-soft">{page.error.message}</p>
+        {/if}
+        <div class="flex gap-2">
+            <a href="/labjacks" class="btn-main">Devices</a>
+            <a href="/" class="btn-line">Log in</a>
         </div>
     </div>
 </div>

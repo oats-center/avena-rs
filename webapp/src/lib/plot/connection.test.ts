@@ -25,17 +25,14 @@ describe('nextConnectionState', () => {
 });
 
 describe('connection labels', () => {
-    it('names each state and colors it', async () => {
-        const { connectionLabel, connectionDotClass, connectionBadgeClass } = await import('./connection');
-        expect(connectionLabel('connected')).toBe('Connected');
-        expect(connectionLabel('connecting')).toBe('Connecting...');
-        expect(connectionLabel('reconnecting')).toBe('Reconnecting...');
-        expect(connectionLabel('disconnected')).toBe('Disconnected');
-        expect(connectionDotClass('connected')).toBe('bg-success');
-        expect(connectionDotClass('disconnected')).toBe('bg-error');
-        expect(connectionDotClass('connecting')).toBe('bg-warning');
-        expect(connectionBadgeClass('connected')).toBe('badge-success');
-        expect(connectionBadgeClass('disconnected')).toBe('badge-error');
-        expect(connectionBadgeClass('reconnecting')).toBe('badge-warning');
+    it('names each state with one word and colors it', async () => {
+        const { connectionLabel, connectionColorClass } = await import('./connection');
+        expect(connectionLabel('connected')).toBe('Live');
+        expect(connectionLabel('connecting')).toBe('Connecting');
+        expect(connectionLabel('reconnecting')).toBe('Reconnecting');
+        expect(connectionLabel('disconnected')).toBe('Offline');
+        expect(connectionColorClass('connected')).toBe('text-success');
+        expect(connectionColorClass('disconnected')).toBe('text-error');
+        expect(connectionColorClass('connecting')).toBe('text-warning');
     });
 });

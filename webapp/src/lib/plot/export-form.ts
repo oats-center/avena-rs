@@ -7,9 +7,6 @@
 import type { ExportRequestPayload } from '../exporter';
 import { normalizeChannelFilters, type ChannelFilterMap } from '../filter-settings';
 
-/** Default length of the export range, ending now, in ms. */
-export const DEFAULT_EXPORT_RANGE_MS = 2 * 60 * 1000;
-
 /** Two-digit zero padding. */
 const pad = (value: number) => value.toString().padStart(2, '0');
 
@@ -24,41 +21,51 @@ export function toLocalInputValue(date: Date): string {
 }
 
 /**
- * Default range of the export form: the last {@link DEFAULT_EXPORT_RANGE_MS} up to
- * `now`, as `datetime-local` values.
+ * Turns a time range into values for the export form's inputs, rounded outward to
+ * whole seconds so a short capture is fully inside.
  *
- * @param now - End of the range.
+ * @param startMs - Range start, Unix ms.
+ * @param endMs - Range end, Unix ms.
  */
-export function defaultExportRange(now: Date): { start: string; end: string } {
+export function exportRangeInputs(startMs: number, endMs: number): { start: string; end: string } {
     return {
-        start: toLocalInputValue(new Date(now.getTime() - DEFAULT_EXPORT_RANGE_MS)),
-        end: toLocalInputValue(now)
+        start: toLocalInputValue(new Date(Math.floor(startMs / 1000) * 1000)),
+        end: toLocalInputValue(new Date(Math.ceil(endMs / 1000) * 1000))
     };
 }
 
 /**
- * Describes the browser's time zone, in which the export times are entered.
+ * Short name of the browser's time zone, in which the export times are entered.
  *
- * @returns E.g. `Europe/Berlin (UTC+02:00)`.
+ * @param date - Date the name is for (daylight saving changes it). Default: now.
+ * @returns E.g. `EST` or `GMT+2`.
  */
-export function describeLocalTimeZone(): string {
-    const name = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time';
-    const offsetMin = -new Date().getTimezoneOffset();
-    const sign = offsetMin >= 0 ? '+' : '-';
-    const abs = Math.abs(offsetMin);
-    return `${name} (UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)})`;
+export function shortTimeZone(date: Date = new Date()): string {
+    const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' }).formatToParts(date);
+    return parts.find((part) => part.type === 'timeZoneName')?.value ?? '';
 }
 
 /**
- * Shows an export input value as UTC, the time the request is sent in.
+ * Tells when the newest data of an export range can be exported.
  *
- * @param value - `datetime-local` value.
- * @returns E.g. `2026-09-28 12:00:05 UTC`, or `""` when the value is not a date.
+ * The archive is written in files of `rotateSecs`, starting at multiples of it since
+ * the Unix epoch, and a file can be exported only once it is closed. So data up to
+ * `endMs` (or up to now, for an end in the future) appears when the file it is in
+ * closes.
+ *
+ * @param endMs - End of the chosen range, Unix ms.
+ * @param nowMs - Current time, Unix ms.
+ * @param rotateSecs - The config's `rotate_secs`.
+ * @returns The local time `HH:MM` (with seconds when files do not end on a minute)
+ *   at which the range is complete, or `null` when it already is.
  */
-export function formatUtcPreview(value: string): string {
-    const date = new Date(value);
-    if (!value || isNaN(date.getTime())) return '';
-    return `${date.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+export function recentDataReadyAt(endMs: number, nowMs: number, rotateSecs: number): string | null {
+    const rotateMs = Math.max(1, rotateSecs) * 1000;
+    const closes = (Math.floor(Math.min(endMs, nowMs) / rotateMs) + 1) * rotateMs;
+    if (!Number.isFinite(closes) || closes <= nowMs) return null;
+    const date = new Date(closes);
+    const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    return date.getSeconds() === 0 ? time : `${time}:${pad(date.getSeconds())}`;
 }
 
 /**

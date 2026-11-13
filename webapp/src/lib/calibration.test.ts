@@ -85,6 +85,16 @@ describe('formatCalibration', () => {
     });
 });
 
+describe('geophone parameters on a linear calibration', () => {
+    it('keeps finite f0 and damping and drops anything else', () => {
+        expect(normalizeCalibration({ type: 'linear', a: 35, b: 0, unit: 'mm/s', f0: 10, damping: '0.7' } as any)).toEqual({
+            type: 'linear', a: 35, b: 0, unit: 'mm/s', f0: 10, damping: 0.7
+        });
+        expect(normalizeCalibration({ type: 'linear', a: 35, b: 0, f0: 'x', damping: null, other: 1 } as any)).toEqual({ type: 'linear', a: 35, b: 0 });
+        expect(normalizeCalibration({ type: 'polynomial', coeffs: [0, 1], f0: 10 } as any)).toEqual({ type: 'polynomial', coeffs: [0, 1] });
+    });
+});
+
 describe('calibration presets', () => {
     /** Source of every non-test .ts and .svelte file under src/, by path. */
     const sources = import.meta.glob(['/src/**/*.{ts,svelte}', '!/src/**/*.test.ts'], {
@@ -94,7 +104,7 @@ describe('calibration presets', () => {
     }) as Record<string, string>;
 
     it('are no longer read, written or offered anywhere in the webapp', () => {
-        expect(Object.keys(sources)).toContain('/src/lib/components/LabJackConfigModal.svelte');
+        expect(Object.keys(sources)).toContain('/src/lib/components/DeviceSetup.svelte');
         const leftovers = Object.entries(sources)
             .filter(([, text]) =>
                 /availableCalibrations|onSaveCalibration|presetIdInputs|handleSavePreset|applyPreset|loadCalibrations|"calibration\.\*"|`calibration\.\$\{|Save Preset/.test(text)

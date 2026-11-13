@@ -7,19 +7,50 @@
  *
  * @module
  */
+import type { YRange } from './axis';
 import { lowerBound, upperBound, type DataPoint } from './stream';
+
+/** One trace of the plot. */
+export interface PlotSeries {
+    /** LabJack channel number. */
+    channel: number;
+    /** Name shown in the hover readout. */
+    name: string;
+    /** Unit of the values. */
+    unit: string;
+    /** Name of the CSS variable with the trace colour, e.g. `--s0`. */
+    colorVar: string;
+    /** Samples sorted by time. */
+    data: DataPoint[];
+    /** Manual Y limits, or `null` to fit the axis to the data. */
+    yRange: YRange | null;
+}
+
+/**
+ * The time axis of the plot: the last `windowSec` seconds ending at the newest sample,
+ * or a capture window with 0 at the trigger.
+ */
+export type PlotAxis =
+    | { kind: 'live'; windowSec: number }
+    | { kind: 'capture'; triggerTime: number; preWindowSec: number; postWindowSec: number };
 
 /**
  * Returns the smallest and largest finite value in a list of points.
  *
  * @param points - Samples to scan. Non-finite values are skipped.
+ * @param from - First index to scan. Default: 0.
+ * @param to - Index after the last one to scan. Default: all of `points`.
  * @returns `{ min, max }`, or `null` if there are no finite values.
  */
-export function computeValueRange(points: DataPoint[]): { min: number; max: number } | null {
+export function computeValueRange(
+    points: DataPoint[],
+    from: number = 0,
+    to: number = points.length
+): { min: number; max: number } | null {
     let min = Number.POSITIVE_INFINITY;
     let max = Number.NEGATIVE_INFINITY;
-    for (const point of points) {
-        const value = point.value;
+    for (let i = from; i < to; i++) {
+        const value = points[i].value;
         if (!Number.isFinite(value)) continue;
         if (value < min) min = value;
         if (value > max) max = value;
@@ -62,17 +93,25 @@ export function selectTimeWindow(
  *
  * @param data - Points sorted by time.
  * @param bucketCount - Number of buckets, usually the plot width in pixels.
- * @returns The reduced series, or `data` itself.
+ * @param from - First index to use. Default: 0.
+ * @param to - Index after the last one to use. Default: all of `data`.
+ * @returns The reduced series, or `data` itself when all of it already fits.
  */
-export function downsampleMinMax(data: DataPoint[], bucketCount: number): DataPoint[] {
+export function downsampleMinMax(
+    data: DataPoint[],
+    bucketCount: number,
+    from: number = 0,
+    to: number = data.length
+): DataPoint[] {
     const buckets = Math.max(1, Math.floor(bucketCount));
-    if (data.length <= buckets * 2) return data;
+    const count = to - from;
+    if (count <= buckets * 2) return from === 0 && to === data.length ? data : data.slice(from, to);
 
-    const bucketSize = Math.ceil(data.length / buckets);
+    const bucketSize = Math.ceil(count / buckets);
     const reduced: DataPoint[] = [];
 
-    for (let start = 0; start < data.length; start += bucketSize) {
-        const end = Math.min(data.length, start + bucketSize);
+    for (let start = from; start < to; start += bucketSize) {
+        const end = Math.min(to, start + bucketSize);
         let minPoint: DataPoint | undefined;
         let maxPoint: DataPoint | undefined;
 
@@ -263,44 +302,90 @@ export function fitTimeTicks(
     return best;
 }
 
-/** Box of a label drawn on the canvas, CSS pixels. */
-export interface LabelBox {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
+/** Smallest automatic grid step, so a flat signal does not collapse the axis. */
+const MIN_AUTO_Y_STEP = 0.01;
+
+/**
+ * Turns data extrema into a Y range with round grid lines.
+ *
+ * Pads the span by 20 %, picks a step of 1, 2 or 5 times a power of ten (at least
+ * 0.01) for `divisions` grid intervals, and snaps the lower edge to a multiple of the
+ * step around the midpoint.
+ *
+ * @param extrema - Data minimum and maximum.
+ * @param divisions - Number of grid intervals.
+ * @returns The `low` and `high` edges of the axis and the grid `step`.
+ */
+export function autoYRange(
+    extrema: { min: number; max: number },
+    divisions: number
+): { low: number; high: number; step: number } {
+    const midpoint = (extrema.min + extrema.max) / 2;
+    const span = Math.max(extrema.max - extrema.min, MIN_AUTO_Y_STEP * divisions) * 1.2;
+    const step = Math.max(MIN_AUTO_Y_STEP, niceStepUp(span / divisions));
+    const total = step * divisions;
+    const low = Number((Math.floor((midpoint - total / 2) / step) * step).toFixed(6));
+    return { low, high: Number((low + total).toFixed(6)), step };
 }
 
 /**
- * Places the trigger level label in the top margin, above the plot area, so it never
- * covers the trace.
+ * Formats a value-axis label with enough decimals to tell neighbouring ticks apart.
  *
- * The box starts at the left edge of the plot area and is centred vertically in the
- * top margin. It is never wider than the plot area and never taller than the margin;
- * text that does not fit is clipped by the caller.
- *
- * @param plotLeft - Left edge of the plot area.
- * @param plotRight - Right edge of the plot area.
- * @param marginTop - Height of the top margin (the plot area starts here).
- * @param textWidth - Measured width of the label text.
- * @param padding - Horizontal space between the text and the box edges.
- * @param height - Preferred box height.
- * @returns The box, with `width` and `height` of at least 0.
+ * @param value - Tick value.
+ * @param step - Distance between ticks: 1 or more gives no more than 2 decimals,
+ *   smaller steps up to 6.
+ * @returns The number without unit, with `−` for negative values.
  */
-export function thresholdLabelBox(
-    plotLeft: number,
-    plotRight: number,
-    marginTop: number,
-    textWidth: number,
-    padding: number = 6,
-    height: number = 18
-): LabelBox {
-    const available = Math.max(0, plotRight - plotLeft);
-    const boxHeight = Math.max(0, Math.min(height, marginTop - 2));
-    return {
-        x: plotLeft,
-        y: Math.max(0, (marginTop - boxHeight) / 2),
-        width: Math.min(available, Math.max(0, textWidth) + 2 * padding),
-        height: boxHeight
-    };
+export function formatAxisValue(value: number, step: number): string {
+    const decimals = step >= 1 ? (Number.isInteger(step) ? 0 : 2) : Math.min(6, Math.max(2, Math.ceil(-Math.log10(step) - 1e-9)));
+    const text = value.toFixed(decimals);
+    return (Number(text) === 0 ? (0).toFixed(decimals) : text).replace('-', '−');
+}
+
+/**
+ * Formats a time as a local wall-clock time to the millisecond.
+ *
+ * @param timestampMs - Unix ms.
+ * @returns `hh:mm:ss.mmm`.
+ */
+export function formatClock(timestampMs: number): string {
+    const date = new Date(timestampMs);
+    const two = (value: number) => String(value).padStart(2, '0');
+    return `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}.${String(date.getMilliseconds()).padStart(3, '0')}`;
+}
+
+/**
+ * Finds the sample closest in time to `time`.
+ *
+ * @param data - Points sorted by time.
+ * @param time - Unix ms.
+ * @returns The point, or `null` for an empty series.
+ */
+export function nearestPoint(data: DataPoint[], time: number): DataPoint | null {
+    if (data.length === 0) return null;
+    const index = lowerBound(data, time);
+    const after = data[Math.min(index, data.length - 1)];
+    const before = data[Math.max(0, index - 1)];
+    return Math.abs(after.timestamp - time) < Math.abs(time - before.timestamp) ? after : before;
+}
+
+/** What a channel's tile shows, from {@link valueStats}. */
+export interface ValueStats {
+    min: number;
+    max: number;
+    /** Largest absolute value. */
+    peak: number;
+}
+
+/**
+ * Minimum, maximum and peak of the samples with `start <= t <= end`.
+ *
+ * @param data - Points sorted by time.
+ * @param start - Window start, Unix ms.
+ * @param end - Window end, Unix ms.
+ * @returns The values, or `null` when the window has no finite sample.
+ */
+export function valueStats(data: DataPoint[], start: number, end: number): ValueStats | null {
+    const range = computeValueRange(data, lowerBound(data, start), upperBound(data, end));
+    return range && { ...range, peak: Math.max(Math.abs(range.min), Math.abs(range.max)) };
 }

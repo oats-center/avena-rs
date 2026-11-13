@@ -6,9 +6,9 @@
  * Each message is a FlatBuffer `Scan`. Receiving only queues it; {@link LiveFeed.pump},
  * called by the page on every animation frame, decodes queued messages in arrival
  * order within a time budget, applies the channel's calibration and noise filters,
- * appends to a rolling buffer sorted by sample time, runs the trigger logic and, at
- * most about 30 times a second, copies the buffers into the reactive snapshots the
- * plots draw.
+ * appends to a rolling buffer sorted by sample time, runs the shared trigger logic
+ * (`Scope`) and, at most about 30 times a second, copies the buffers or the capture
+ * into the reactive state the plot draws.
  *
  * @module
  */
@@ -18,9 +18,11 @@ import { FlatBufferParser } from '../flatbuffer-parser';
 import type { LabJackConfig } from '../labjack-config';
 import type { NatsService } from '../nats.svelte';
 import { liveLabJackChannelSubject } from '../subjects';
-import { deriveAutoTimeWindowSec, requiredBufferPoints, snapshotKeepMs } from './channel';
+import { defaultWindowSec, requiredBufferPoints, snapshotKeepMs } from './channel';
 import { ChannelView } from './channel-view.svelte';
 import { nextConnectionState, type LiveConnectionState } from './connection';
+import { latestFinitePoint } from './render';
+import { Scope } from './scope.svelte';
 import { ScanMessageQueue, drainChannelQueue, snapshotNewest } from './stream';
 
 /**
@@ -34,20 +36,28 @@ const DECODE_BATCH_MESSAGES = 50;
  */
 const MIN_SNAPSHOT_INTERVAL_MS = 33;
 /**
+ * Points copied per ms of snapshot interval before the interval is stretched: a
+ * long window at a high rate (30 s of six 10 kHz channels is over 2 million points)
+ * is copied and redrawn less often, so the page stays responsive.
+ */
+const SNAPSHOT_POINTS_PER_MS = 20_000;
+/**
  * Most undecoded messages held per channel between frames. Normally a frame finds at
  * most a few; this is reached only if decoding stalls for a long time (for example a
  * background tab whose timers the browser throttles). Then the oldest are dropped,
- * counted, shown in Data Statistics, and appear as a gap in the plot.
+ * counted, and appear as a gap in the plot.
  */
 const MAX_QUEUED_MESSAGES_PER_CHANNEL = 5000;
 
 /** Live subscriptions, decoding and connection state for one config. */
 export class LiveFeed {
     /**
-     * One state object per enabled channel: settings, trigger state, live buffer and
-     * the snapshot the plot draws (see `ChannelView`).
+     * One state object per enabled channel: live buffer, the snapshot the plot draws
+     * and display options (see `ChannelView`).
      */
     readonly views: Map<number, ChannelView>;
+    /** Mode, time window, trigger and capture shared by all channels (see `Scope`). */
+    readonly scope: Scope;
     #connection = $state<LiveConnectionState>('connecting');
     #lostReason = $state('');
     /** One subscription per selected channel. */
@@ -57,9 +67,7 @@ export class LiveFeed {
     private parser = new FlatBufferParser();
     /** Calibration of every enabled channel. */
     private calibrations = new Map<number, CalibrationSpec>();
-    /** Automatic X window in seconds, from the scan rate. */
-    private autoTimeWindowSec: number;
-    /** Maximum points kept in each live buffer; follows the axis settings. */
+    /** Maximum points kept in each live buffer; follows the time window. */
     private maxPoints = 0;
     /** True when buffers changed since the last copy into the snapshots. */
     private dirty = false;
@@ -73,34 +81,36 @@ export class LiveFeed {
      * Starts following the connection's state. Nothing is subscribed until
      * {@link LiveFeed.select}.
      *
-     * Every enabled channel gets a `ChannelView`: the one in `previous` when there is
-     * one, so a reconnect keeps each channel's mode, axis and trigger settings;
-     * otherwise a new one in free-run mode with auto Y, the automatic X window and the
-     * config's noise filters.
+     * Every enabled channel gets a `ChannelView`: the one of `previous` when there is
+     * one, else a new one with auto Y and the config's noise filters. With `previous`
+     * the feed also takes over its `Scope`, so a reconnect keeps the mode, time
+     * window, trigger and display settings; otherwise the screen starts in free run
+     * with the window from `defaultWindowSec`.
      *
      * @param service - Connection to subscribe on, normally the session's shared one.
      *   It is never closed here.
      * @param config - Config of the LabJack to plot.
-     * @param previous - Views of an earlier feed of the same config, to keep.
+     * @param previous - An earlier feed of the same config, whose settings to keep.
      */
     constructor(
         private readonly service: NatsService,
         readonly config: LabJackConfig,
-        previous?: ReadonlyMap<number, ChannelView>
+        previous?: LiveFeed
     ) {
         const settings = config.sensor_settings;
-        this.autoTimeWindowSec = deriveAutoTimeWindowSec(settings.scan_rate_hz);
         this.views = new Map();
         for (const channel of settings.channels_enabled) {
             const calibration = normalizeCalibration(settings.calibrations?.[String(channel)]);
             this.calibrations.set(channel, calibration);
-            let view = previous?.get(channel);
+            let view = previous?.views.get(channel);
             if (!view) {
-                view = new ChannelView(channel, this.autoTimeWindowSec);
+                view = new ChannelView(channel);
                 view.configureFilter(settings.filters?.[String(channel)], calibration, settings.scan_rate_hz);
             }
             this.views.set(channel, view);
         }
+        this.scope = previous?.scope ?? new Scope(this.views, defaultWindowSec(settings.scan_rate_hz));
+        this.scope.attach(this.views);
 
         // Typed as a plain async iterable, but the client returns a queued iterator;
         // without `stop` the reader would stay registered on the shared connection.
@@ -139,9 +149,9 @@ export class LiveFeed {
      * A channel that is new in `channels` is subscribed on its live subject
      * (`liveLabJackChannelSubject`: `avenars.<site>.<box>.<source>.live.chNN`, or
      * `<root>.<asset>.data.chNN` for legacy configs); one no longer in it is
-     * unsubscribed. Either way its buffer, stream state, counters, queued messages and
-     * unfinished trigger capture are dropped, so a channel selected again starts a
-     * fresh trace.
+     * unsubscribed. Either way its buffer, stream state, counters and queued messages
+     * are dropped, so a channel selected again starts a fresh trace. The scope is told
+     * the new selection (see `Scope.setShown`).
      *
      * @param channels - Channels to plot. Channels the config does not enable are ignored.
      * @throws If subscribing throws (for example on a closed connection).
@@ -162,6 +172,7 @@ export class LiveFeed {
             this.restart(channel);
             this.subscribe(channel);
         }
+        this.scope.setShown(Array.from(this.views.keys()).filter((channel) => this.subscriptions.has(channel)));
         if (this.#connection === 'connecting') this.#connection = 'connected';
         this.dirty = true;
     }
@@ -169,6 +180,7 @@ export class LiveFeed {
     /** Empties a channel's trace and its queued messages. */
     private restart(channel: number): void {
         this.views.get(channel)?.resetStream();
+        this.scope.restarted(channel);
         this.queue.clearChannel(channel);
     }
 
@@ -205,12 +217,14 @@ export class LiveFeed {
      * `firstSampleUnixNs + i * sampleIntervalNs` from its `Scan` and the channel's
      * calibration; missing time becomes a gap marker, repeated or late messages are
      * skipped, and a timeline that jumps backward starts a new buffer (see
-     * `drainChannelQueue`). After each message the trigger logic runs on the new points.
+     * `drainChannelQueue`). After each message the scope's trigger logic runs on the
+     * new points.
      *
-     * Then, if anything changed and {@link MIN_SNAPSHOT_INTERVAL_MS} has passed since
-     * the last copy, the newest part of every plotted channel's buffer (see
-     * `snapshotKeepMs`) and its stream counters are copied into its reactive snapshot,
-     * which redraws the plot.
+     * Then, once the snapshot interval has passed ({@link MIN_SNAPSHOT_INTERVAL_MS},
+     * longer for very large windows), the scope publishes its capture and, if data
+     * arrived, every plotted channel gets its latest value and stream counters and,
+     * while no capture is on screen, a copy of the newest part of its buffer (see
+     * `snapshotKeepMs`).
      *
      * @param budgetMs - Decoding time allowed, in ms.
      */
@@ -218,10 +232,19 @@ export class LiveFeed {
         this.resizeBuffers();
         const deadline = performance.now() + budgetMs;
         while (this.decodeTurn() && performance.now() < deadline);
-        if (this.dirty && performance.now() - this.lastFlushAt >= MIN_SNAPSHOT_INTERVAL_MS) {
+        const now = performance.now();
+        this.scope.settle(now);
+        const settings = this.config.sensor_settings;
+        const points = settings.scan_rate_hz * this.scope.windowSec * this.subscriptions.size;
+        if (now - this.lastFlushAt < Math.max(MIN_SNAPSHOT_INTERVAL_MS, points / SNAPSHOT_POINTS_PER_MS)) return;
+        const published = this.scope.publish();
+        if (!this.dirty && !published) return;
+        if (this.dirty) {
+            const keepMs = snapshotKeepMs(this.scope.windowSec);
             for (const channel of this.subscriptions.keys()) {
                 const view = this.views.get(channel)!;
-                view.liveData = snapshotNewest(view.live.buffer, snapshotKeepMs(view.axis.xWindowSec));
+                if (!this.scope.frame) view.liveData = snapshotNewest(view.live.buffer, keepMs);
+                view.latest = latestFinitePoint(view.live.buffer)?.value ?? null;
                 const stats = view.live.stats;
                 view.streamStatus = {
                     dropped: this.queue.droppedMessages.get(channel) ?? 0,
@@ -232,22 +255,17 @@ export class LiveFeed {
                 };
             }
             this.dirty = false;
-            this.lastFlushAt = performance.now();
         }
+        this.lastFlushAt = now;
     }
 
     /**
-     * Sets the buffer length to what the longest X window needs (see
+     * Sets the buffer length to what the time window needs (see
      * `requiredBufferPoints`) and, when it changed, drops the oldest points beyond it.
      */
     private resizeBuffers(): void {
         const settings = this.config.sensor_settings;
-        const maxPoints = requiredBufferPoints(
-            settings.scan_rate_hz,
-            settings.scans_per_read,
-            this.autoTimeWindowSec,
-            this.views.values()
-        );
+        const maxPoints = requiredBufferPoints(settings.scan_rate_hz, settings.scans_per_read, this.scope.windowSec);
         if (maxPoints === this.maxPoints) return;
         this.maxPoints = maxPoints;
         for (const view of this.views.values()) {
@@ -274,7 +292,7 @@ export class LiveFeed {
                 (payload) => this.parser.parse(payload),
                 this.calibrations.get(channel)!,
                 this.maxPoints,
-                (chunkStartIndex, reset, chunk) => view.onChunk(chunkStartIndex, reset, chunk),
+                (chunkStartIndex, reset, chunk) => this.scope.onChunk(channel, chunkStartIndex, reset, chunk),
                 DECODE_BATCH_MESSAGES,
                 view.filter
             );

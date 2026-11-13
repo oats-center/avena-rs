@@ -1,17 +1,15 @@
 /**
- * Per-channel settings and derived values of the live plot page.
+ * Settings and derived values of the live plot page: plot mode, time window presets,
+ * buffer sizing, the plot selection and the trigger defaults.
  *
- * Pure TypeScript with no Svelte dependency, so it is unit tested directly. The page
- * keeps one {@link "plot/channel-view.svelte"!ChannelView} per enabled channel; these
- * helpers compute what it shows from that state.
+ * Pure TypeScript with no Svelte dependency, so it is unit tested directly.
  *
  * @module
  */
-import type { DataPoint } from './stream';
-import type { Acquisition, TriggerCapture, TriggerSettings } from './trigger';
+import type { TriggerSettings } from './trigger';
 
 /**
- * Plot mode of one channel.
+ * Plot mode of the screen, shared by every shown channel.
  *
  * `free_run` scrolls continuously. `trigger_normal` shows a capture of each level
  * crossing and looks for the next one once the capture window has passed.
@@ -19,24 +17,8 @@ import type { Acquisition, TriggerCapture, TriggerSettings } from './trigger';
  */
 export type ChannelPlotMode = 'free_run' | 'trigger_normal' | 'trigger_single';
 
-/** Axis settings of one channel, edited in its channel card's toolbar. */
-export interface AxisSettings {
-    /** When true the plot scales Y to the data and ignores `yMin` and `yMax`. */
-    autoY: boolean;
-    /** Lower Y limit when `autoY` is false. */
-    yMin: number;
-    /** Upper Y limit when `autoY` is false. Kept above `yMin` by `applyAxisLimitInput`. */
-    yMax: number;
-    /** Width of the X axis, and of a trigger capture, in seconds. Above 0. */
-    xWindowSec: number;
-    /** Mirrors the X axis. */
-    invertX: boolean;
-    /** Mirrors the Y axis. */
-    invertY: boolean;
-}
-
 /**
- * Stream counters of one channel shown in Data Statistics: messages dropped because
+ * Stream counters of one channel kept per channel: messages dropped because
  * the queue overflowed, gaps (missing time between messages), timeline resets, samples
  * skipped as duplicates, and undecodable payloads.
  */
@@ -55,8 +37,8 @@ export interface ChannelStreamStatus {
 export const TARGET_SAMPLES_PER_WINDOW = 1000;
 
 /**
- * Live snapshots cover this multiple of the channel's X window, so the plot edge is
- * never empty.
+ * Live snapshots cover this multiple of the time window, so the plot edge is never
+ * empty.
  */
 export const SNAPSHOT_OVERSCAN_FACTOR = 1.25;
 
@@ -105,24 +87,7 @@ export function deriveAutoTimeWindowSec(scanRateHz: number): number {
 }
 
 /**
- * Axis settings a channel starts with: auto Y with limits -1 to 1, the automatic X
- * window, no inversion.
- *
- * @param autoTimeWindowSec - Automatic X window, seconds.
- */
-export function defaultAxisSettings(autoTimeWindowSec: number): AxisSettings {
-    return {
-        autoY: true,
-        yMin: -1,
-        yMax: 1,
-        xWindowSec: autoTimeWindowSec,
-        invertX: false,
-        invertY: false
-    };
-}
-
-/**
- * Trigger settings a channel starts with: a rising edge at 0, 40 % of the window
+ * Trigger settings the screen starts with: a rising edge at 0, 40 % of the window
  * before the trigger and automatic hysteresis.
  */
 export const DEFAULT_TRIGGER_SETTINGS: TriggerSettings = {
@@ -202,89 +167,89 @@ export function togglePlotSelection(
     return next;
 }
 
+/** Time windows offered in the toolbar, seconds. */
+export const WINDOW_PRESETS_SEC = [0.1, 1, 5, 30] as const;
+
 /**
- * Returns the number of samples each live buffer keeps.
- *
- * The window is the larger of twice the automatic X window and twice each channel's X
- * window (at least 0.1 s); a trigger capture is one X window long. It is multiplied by
- * the scan rate, plus 10 % and one read of headroom: the actual scan rate can be
- * slightly above the configured one, and gap markers take a slot each.
+ * Most samples kept per channel. A sample is an object of about 100 bytes, so six
+ * channels at this cap hold roughly 250 MB. It fits the 30 s window up to 10.6 kHz;
+ * above that rate the window is not offered (see {@link windowSupported}).
+ */
+export const MAX_BUFFER_POINTS = 400_000;
+
+/**
+ * Tells whether a time window fits the live buffer at a scan rate: the
+ * {@link SNAPSHOT_OVERSCAN_FACTOR} windows the plot needs must stay within
+ * {@link MAX_BUFFER_POINTS}.
  *
  * @param scanRateHz - Configured scan rate.
- * @param scansPerRead - Configured scans per read; values below 1 count as 1.
- * @param autoTimeWindowSec - Automatic X window, seconds.
- * @param channels - Axis settings of every channel.
+ * @param windowSec - Time window, seconds.
  */
-export function requiredBufferPoints(
-    scanRateHz: number,
-    scansPerRead: number,
-    autoTimeWindowSec: number,
-    channels: Iterable<{ axis: AxisSettings }>
-): number {
-    let requiredSeconds = autoTimeWindowSec * 2;
-    for (const { axis } of channels) {
-        requiredSeconds = Math.max(requiredSeconds, Math.max(0.1, axis.xWindowSec) * 2);
-    }
-    const perRead = Math.max(1, scansPerRead || 1);
-    return Math.ceil(scanRateHz * requiredSeconds * 1.1) + perRead;
+export function windowSupported(scanRateHz: number, windowSec: number): boolean {
+    return scanRateHz * windowSec * SNAPSHOT_OVERSCAN_FACTOR <= MAX_BUFFER_POINTS;
 }
 
 /**
- * Returns how much of a channel's live buffer the plot snapshot keeps, in ms: the X
+ * Picks the time window the screen starts with: the longest preset that is not longer
+ * than the automatic window (see {@link deriveAutoTimeWindowSec}), else the shortest.
+ *
+ * @param scanRateHz - Configured scan rate.
+ *
+ * @example
+ * ```ts
+ * defaultWindowSec(500);   // 1
+ * defaultWindowSec(10000); // 0.1
+ * ```
+ */
+export function defaultWindowSec(scanRateHz: number): number {
+    const auto = deriveAutoTimeWindowSec(scanRateHz);
+    let chosen: number = WINDOW_PRESETS_SEC[0];
+    for (const preset of WINDOW_PRESETS_SEC) if (preset <= auto) chosen = preset;
+    return chosen;
+}
+
+/**
+ * Returns the number of samples each live buffer keeps.
+ *
+ * The buffer spans {@link SNAPSHOT_OVERSCAN_FACTOR} time windows, at least twice
+ * {@link TARGET_SAMPLES_PER_WINDOW} samples, plus 10 % and two reads of headroom: the
+ * actual scan rate can be slightly above the configured one, gap markers take a slot
+ * each, and a shared capture must still find its window in the buffer of a channel
+ * whose messages arrive a read before or after the trigger channel's. The result never
+ * exceeds {@link MAX_BUFFER_POINTS}.
+ *
+ * @param scanRateHz - Configured scan rate.
+ * @param scansPerRead - Configured scans per read; values below 1 count as 1.
+ * @param windowSec - Time window, seconds.
+ */
+export function requiredBufferPoints(scanRateHz: number, scansPerRead: number, windowSec: number): number {
+    const samples = Math.max(scanRateHz * windowSec * SNAPSHOT_OVERSCAN_FACTOR, 2 * TARGET_SAMPLES_PER_WINDOW);
+    const perRead = Math.max(1, scansPerRead || 1);
+    return Math.min(MAX_BUFFER_POINTS, Math.ceil(samples * 1.1) + 2 * perRead);
+}
+
+/**
+ * Returns how much of a channel's live buffer the plot snapshot keeps, in ms: the time
  * window times {@link SNAPSHOT_OVERSCAN_FACTOR}, at least 0.25 s.
  *
- * @param xWindowSec - The channel's X window, seconds.
+ * @param xWindowSec - Time window, seconds.
  */
 export function snapshotKeepMs(xWindowSec: number): number {
     return Math.max(0.25, xWindowSec * SNAPSHOT_OVERSCAN_FACTOR) * 1000;
 }
 
 /**
- * What one channel's `RealTimePlot` draws: the live snapshot scrolling through a
- * window, or a trigger capture with the trigger at 0 s.
- */
-export type PlotTrace =
-    | { kind: 'live'; data: DataPoint[]; windowSec: number }
-    | { kind: 'capture'; capture: TriggerCapture };
-
-/**
- * Text of a channel's status badge.
+ * Converts the config's `gains` setting to the input range of the LabJack.
  *
- * @param mode - The channel's plot mode.
- * @param acquisition - The channel's acquisition state.
- * @returns `Running` in free run. In a trigger mode `Pre-buffering` or `Waiting`
- *   without a capture, `Collecting` while one fills, and for a complete one `Holding`
- *   in single-shot (stopped until armed) or `Triggered` in normal (still looking).
+ * @param gains - 1, 10, 100 or 1000.
+ * @returns The range in volts on either side of 0: 10, 1, 0.1 or 0.01.
  */
-export function channelStatusLabel(mode: ChannelPlotMode, acquisition: Acquisition): string {
-    switch (acquisition.kind) {
-        case 'running':
-            return 'Running';
-        case 'prebuffering':
-            return 'Pre-buffering';
-        case 'armed':
-            return 'Waiting';
-        case 'collecting':
-            return 'Collecting';
-        case 'holding':
-            return mode === 'trigger_single' ? 'Holding' : 'Triggered';
-    }
+export function inputRangeVolts(gains: number): number {
+    return Number((10 / (gains > 0 ? gains : 1)).toPrecision(6));
 }
 
 /**
- * Average sample rate of a snapshot: points divided by its time span.
- *
- * @param data - Snapshot, sorted by time.
- * @returns Rounded Hz, or 0 for fewer than two points.
- */
-export function snapshotRateHz(data: DataPoint[]): number {
-    if (data.length <= 1) return 0;
-    const latest = data[data.length - 1];
-    return Math.round(1000 * (data.length - 1) / (latest?.timestamp - data[0]?.timestamp));
-}
-
-/**
- * Text of the stream-problem badge of one channel, or `null` when there is nothing to
+ * Stream problems of one channel as text, or `null` when there is nothing to
  * report.
  *
  * @param channel - LabJack channel number.

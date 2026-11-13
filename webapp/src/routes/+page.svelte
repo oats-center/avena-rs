@@ -1,57 +1,37 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import { goto } from "$app/navigation";
-    import { sharedConnection, writeSession } from "$lib/config-store";
-    
+    import { readSession, sharedConnection, writeSession } from "$lib/config-store";
+
+    /** localStorage item holding the last server URL that connected. */
+    const SERVER_ITEM = "avena.server";
+
     /**
      * WebSocket URL of central NATS as typed by the user. A bare host is accepted too
      * (see `connect` in `$lib/nats.svelte`).
      */
-    let serverName = $state<string>("ws://nats1.oats:8080");
+    let serverName = $state("ws://nats1.oats:8080");
     /** File chosen in the credentials input, kept to show its name. */
     let credentialsFile = $state<File | null>(null);
-    let loading = $state<boolean>(false);
-    /** Error message shown above the form. Empty hides the alert. */
-    let alert = $state<string>("");
-    
+    let loading = $state(false);
+    /** Error shown under the Connect button. Empty hides it. */
+    let alert = $state("");
     /** The credentials file input, read again at submit time. */
     let credentialsInput = $state<HTMLInputElement | null>(null);
     /** True while a connection attempt is running, so a second submit is ignored. */
     let connecting = false;
 
-    // A file picked before hydration fired no `change` handler; show its name anyway.
+    // A tab that is already logged in goes on to the device list. Otherwise start from
+    // the last server; a file picked before hydration fired no `change`, so show it.
     onMount(() => {
-        const file = credentialsInput?.files?.[0];
-        if (file && !credentialsFile) credentialsFile = file;
+        if (readSession()) return void openDevices();
+        serverName = localStorage.getItem(SERVER_ITEM) ?? serverName;
+        credentialsFile = credentialsInput?.files?.[0] ?? credentialsFile;
     });
 
-    /**
-     * Remembers the chosen credentials file so its name can be shown.
-     *
-     * The file is read at submit time, not here, so a file chosen before the page finished
-     * loading is still used.
-     *
-     * @param event - `change` event from the file input.
-     */
-    function handleFileUpload(event: Event) {
-        const target = event.target as HTMLInputElement;
-        const file = target.files?.[0];
-        if (file) {
-            credentialsFile = file;
-            alert = "";
-        }
-    }
-
-    /**
-     * Returns the text of the credentials file currently chosen in the input, falling back
-     * to the last file seen by {@link handleFileUpload}. Returns an empty string when no file
-     * has been chosen.
-     */
-    async function readCredentials(): Promise<string> {
-        const file = credentialsInput?.files?.[0] ?? credentialsFile;
-        if (!file) return "";
-        credentialsFile = file;
-        return await file.text();
+    /** Navigates to `/labjacks`, with a full page load if client-side navigation fails. */
+    function openDevices() {
+        return goto("/labjacks").catch(() => window.location.assign("/labjacks"));
     }
 
     /**
@@ -59,34 +39,37 @@
      *
      * Opens the session's shared connection (`sharedConnection`), which the other pages
      * then use instead of connecting again. On success it stores the login data with
-     * `writeSession`, then navigates with `goto`, falling back to a full page load (which
-     * reconnects from the stored login data) if client-side navigation fails. On failure
-     * it sets an alert. Errors are caught, so the returned promise does not reject.
+     * `writeSession` and the server URL in localStorage, then navigates. On failure it
+     * sets `alert`. Errors are caught, so the returned promise does not reject.
      *
-     * The credentials file is read from the input here, at submit time. Only one attempt
-     * runs at a time; a submit while one is running is ignored.
+     * The credentials file is read from the input here, at submit time, so a file chosen
+     * before the page finished loading is still used. Only one attempt runs at a time; a
+     * submit while one is running is ignored.
      */
     async function connectToNats() {
         if (connecting) return;
         if (!serverName.trim()) {
-            alert = "Please enter a server URL";
+            alert = "Enter a server URL";
             return;
         }
 
         connecting = true;
-        let creds: string;
+        let creds = "";
         try {
-            creds = await readCredentials();
+            const file = credentialsInput?.files?.[0] ?? credentialsFile;
+            if (file) {
+                credentialsFile = file;
+                creds = await file.text();
+            }
         } catch (error) {
             connecting = false;
-            alert = "Failed to read credentials file. Please try again.";
+            alert = "Could not read the credentials file";
             console.error("Error reading file:", error);
             return;
         }
-
         if (!creds) {
             connecting = false;
-            alert = "Please upload a credentials file";
+            alert = "Choose a credentials file";
             return;
         }
 
@@ -96,14 +79,13 @@
             const session = { server: serverName, creds };
             if (await sharedConnection(session)) {
                 writeSession(session);
-                await goto("/labjacks").catch(() => {
-                    window.location.assign("/labjacks");
-                });
+                localStorage.setItem(SERVER_ITEM, serverName);
+                await openDevices();
             } else {
-                alert = "Connection failed. Please check your server URL and credentials file.";
+                alert = "Connection failed. Check the server URL and the credentials file.";
             }
         } catch (error) {
-            alert = "Connection failed. Please check your server URL and credentials file.";
+            alert = "Connection failed. Check the server URL and the credentials file.";
             console.error("Error Initializing NATS Connection:", error);
         } finally {
             loading = false;
@@ -116,143 +98,46 @@
 @component
 Login page at `/`. It takes no URL parameters.
 
-The user enters the WebSocket URL of central NATS (default `ws://nats1.oats:8080`) and
-picks a `.creds` file. On submit the page opens the session's shared connection
-(`sharedConnection` in `$lib/config-store`), which the other pages reuse, and stores the
-login data with `writeSession` (sessionStorage items `serverName`, the server URL as
-typed, and `credentialsContent`, the full text of the `.creds` file), so a page reload
-can connect again.
+The user enters the WebSocket URL of central NATS and picks a `.creds` file. The URL
+starts as the last one that connected from this browser (localStorage item
+`avena.server`), else `ws://nats1.oats:8080`. On submit the page opens the session's
+shared connection (`sharedConnection` in `$lib/config-store`), which the other pages
+reuse, and stores the login data with `writeSession` (sessionStorage, this tab only), so
+a page reload can connect again. The credentials are never written to localStorage.
 
-It then navigates to `/labjacks`. The page subscribes to no subjects and reads or writes
-no KV keys. It does not read the stored login data, so an earlier login in the same tab
-does not skip this page.
+It then navigates to `/labjacks`. A tab that already holds login data goes there at
+once; log out there to connect to another server. The page subscribes to no subjects
+and reads or writes no KV keys.
 -->
 <svelte:head>
-    <title>Login - Avena-RS LabJack Management</title>
+    <title>Avena</title>
 </svelte:head>
 
-<div class="min-h-screen bg-base-300 flex items-center justify-center p-4" data-theme="dark">
-    <!-- Main Login Card -->
-    <div class="w-full max-w-md">
-        <!-- Logo/Brand Section -->
-        <div class="text-center mb-8">
-            <div class="avatar placeholder mb-6">
-                <div class="flex items-center justify-center h-12 w-12">
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      fill="none"
-                      viewBox="2 2 24 24"
-                      stroke-width="1.5"
-                      stroke="currentColor"
-                      class="w-12 h-12"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
-                      />
-                    </svg>
-                  </div>
-                  
-            </div>
-            <h1 class="text-4xl font-bold text-base-content mb-2">Avena-RS</h1>
-            <p class="text-base-content/70 text-lg">Roadside Infrastructure Dashboard</p>
+<div class="flex min-h-screen items-center justify-center bg-base-300 px-4 py-8 text-base-content">
+    <form class="flex w-full max-w-[380px] flex-col gap-5" onsubmit={(event) => { event.preventDefault(); connectToNats(); }}>
+        <div class="mb-3 flex items-center gap-3">
+            <svg aria-hidden="true" class="text-primary" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 14h5l3-9 5 18 4-13 2 4h5"/></svg>
+            <h1 class="text-[22px] font-semibold tracking-tight">Avena</h1>
         </div>
-
-        <!-- Login Form Card -->
-        <div class="card bg-base-100 shadow-2xl">
-            <div class="card-body">
-                <div class="text-center mb-6">
-                    <h2 class="card-title text-2xl justify-center mb-2">Connect to NATS Server</h2>
-                    <p class="text-base-content/70 text-sm">Enter server details and upload credentials file to access the dashboard</p>
-                </div>
-
-                <!-- Alert Message -->
-                {#if alert}
-                    <div class="alert alert-error mb-6">
-                        <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
-                            <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/>
-                        </svg>
-                        <span>{alert}</span>
-                    </div>
-                {/if}
-
-                <!-- Form Fields -->
-                <form onsubmit={(e) => { e.preventDefault(); connectToNats(); }} class="space-y-6">
-                    <!-- Server URL Field -->
-                    <div class="form-control">
-                        <label class="label" for="server">
-                            <span class="label-text">Server URL</span>
-                        </label>
-                        <div class="relative">
-                            <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                                <svg class="h-5 w-5 text-base-content/50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
-                                </svg>
-                            </div>
-                            <input
-                                id="server"
-                                type="text"
-                                placeholder="ws://nats1.oats:8080"
-                                bind:value={serverName}
-                                class="input input-bordered w-full pl-10"
-                                required
-                            />
-                        </div>
-                    </div>
-
-                    <!-- Credentials File Upload Field -->
-                    <div class="form-control">
-                        <label class="label" for="credentials">
-                            <span class="label-text">Credentials File</span>
-                        </label>
-                        <div class="relative">
-                            <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                                <svg class="h-5 w-5 text-base-content/50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
-                                </svg>
-                            </div>
-                            <input
-                                id="credentials"
-                                type="file"
-                                accept=".creds,.txt"
-                                bind:this={credentialsInput}
-                                onchange={handleFileUpload}
-                                class="file-input file-input-bordered w-full pl-10"
-                            />
-                        </div>
-                        <div class="label">
-                            <span class="label-text-alt">
-                                {#if credentialsFile}
-                                    ✅ {credentialsFile.name} uploaded
-                                {:else}
-                                    Upload your NATS credentials file (.creds)
-                                {/if}
-                            </span>
-                        </div>
-                        
-                    </div>
-
-                    <!-- Connect Button -->
-                    <button
-                        type="submit"
-                        disabled={loading}
-                        aria-busy={loading}
-                        class="btn btn-warning w-full"
-                    >
-                        {#if loading}
-                            <span class="loading loading-spinner loading-sm"></span>
-                            Connecting...
-                        {:else}
-                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>
-                            </svg>
-                            Connect with Credentials
-                        {/if}
-                    </button>
-                </form>
-
-            </div>
+        <div class="flex flex-col gap-2">
+            <label class="cap" for="server">Server</label>
+            <input id="server" type="text" class="field num bg-base-100" bind:value={serverName} autocomplete="url" />
         </div>
-    </div>
+        <div class="flex flex-col gap-2">
+            <label class="cap" for="creds">Credentials</label>
+            <label for="creds" class="field num flex cursor-pointer items-center justify-between gap-3 bg-base-100 focus-within:border-primary">
+                <span class="flex min-w-0 items-center gap-2.5">
+                    {#if credentialsFile}
+                        <svg aria-hidden="true" class="shrink-0 text-success" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"/></svg>
+                    {/if}
+                    <span class="truncate">{credentialsFile?.name ?? ".creds"}</span>
+                </span>
+                <span class="font-sans text-[13px] text-muted">{credentialsFile ? "Change" : "Choose"}</span>
+                <input id="creds" type="file" accept=".creds,.txt" class="sr-only" bind:this={credentialsInput}
+                    onchange={() => { credentialsFile = credentialsInput?.files?.[0] ?? credentialsFile; alert = ""; }} />
+            </label>
+        </div>
+        <button id="connect" type="submit" class="btn-main mt-2 text-[15px]" disabled={loading} aria-busy={loading}>Connect</button>
+        {#if alert}<p class="text-sm text-error" role="alert">{alert}</p>{/if}
+    </form>
 </div>

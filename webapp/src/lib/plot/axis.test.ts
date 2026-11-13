@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyAxisLimitInput, parseFiniteInput, seedManualYLimits } from './axis';
+import { applyYLimitInput, parseFiniteInput, seedManualYLimits } from './axis';
 
-const limits = { yMin: -1, yMax: 1, xWindowSec: 2 };
+const limits = { min: -1, max: 1 };
 
 describe('parseFiniteInput', () => {
     it('accepts 0 and negative numbers', () => {
@@ -18,42 +18,30 @@ describe('parseFiniteInput', () => {
     });
 });
 
-describe('applyAxisLimitInput', () => {
-    it('keeps Y Min 0 and Y Max 0 as typed', () => {
-        expect(applyAxisLimitInput(limits, 'yMin', '0')).toEqual({ ok: true, limits: { ...limits, yMin: 0 } });
-        expect(applyAxisLimitInput(limits, 'yMax', '0')).toEqual({ ok: true, limits: { ...limits, yMax: 0 } });
+describe('applyYLimitInput', () => {
+    it('keeps a limit of 0 as typed', () => {
+        expect(applyYLimitInput(limits, 'min', '0')).toEqual({ min: 0, max: 1 });
+        expect(applyYLimitInput(limits, 'max', '0')).toEqual({ min: -1, max: 0 });
     });
 
-    it('rejects Y Min at or above Y Max', () => {
-        expect(applyAxisLimitInput(limits, 'yMin', '1').ok).toBe(false);
-        expect(applyAxisLimitInput(limits, 'yMax', '-3').ok).toBe(false);
-    });
-
-    it('requires an X window above 0', () => {
-        expect(applyAxisLimitInput(limits, 'xWindowSec', '0').ok).toBe(false);
-        expect(applyAxisLimitInput(limits, 'xWindowSec', '-1').ok).toBe(false);
-        expect(applyAxisLimitInput(limits, 'xWindowSec', '0.05')).toEqual({
-            ok: true,
-            limits: { ...limits, xWindowSec: 0.05 }
-        });
-    });
-
-    it('rejects text that is not a number', () => {
-        expect(applyAxisLimitInput(limits, 'yMin', '')).toEqual({ ok: false, error: 'Enter a number.' });
+    it('rejects a minimum at or above the maximum, and text that is not a number', () => {
+        expect(applyYLimitInput(limits, 'min', '1')).toBeNull();
+        expect(applyYLimitInput(limits, 'max', '-3')).toBeNull();
+        expect(applyYLimitInput(limits, 'min', '')).toBeNull();
     });
 });
 
 describe('seedManualYLimits', () => {
-    const current = { yMin: -1, yMax: 1 };
+    const current = { min: -1, max: 1 };
     it('keeps round auto ranges as they are', () => {
-        expect(seedManualYLimits({ low: -2, high: 2 }, current)).toEqual({ yMin: -2, yMax: 2 });
-        expect(seedManualYLimits({ low: 3.6, high: 3.84 }, current)).toEqual({ yMin: 3.6, yMax: 3.84 });
-        expect(seedManualYLimits({ low: -500, high: 1500 }, current)).toEqual({ yMin: -500, yMax: 1500 });
+        expect(seedManualYLimits({ low: -2, high: 2 }, current)).toEqual({ min: -2, max: 2 });
+        expect(seedManualYLimits({ low: 3.6, high: 3.84 }, current)).toEqual({ min: 3.6, max: 3.84 });
+        expect(seedManualYLimits({ low: -500, high: 1500 }, current)).toEqual({ min: -500, max: 1500 });
     });
     it('rounds outward to a sensible precision', () => {
-        expect(seedManualYLimits({ low: 0.12345, high: 0.30001 }, current)).toEqual({ yMin: 0.123, yMax: 0.301 });
-        expect(seedManualYLimits({ low: 101.2345, high: 187.891 }, current)).toEqual({ yMin: 101.2, yMax: 187.9 });
-        expect(seedManualYLimits({ low: 0.1 + 0.2, high: 0.7 }, current)).toEqual({ yMin: 0.3, yMax: 0.7 });
+        expect(seedManualYLimits({ low: 0.12345, high: 0.30001 }, current)).toEqual({ min: 0.123, max: 0.301 });
+        expect(seedManualYLimits({ low: 101.2345, high: 187.891 }, current)).toEqual({ min: 101.2, max: 187.9 });
+        expect(seedManualYLimits({ low: 0.1 + 0.2, high: 0.7 }, current)).toEqual({ min: 0.3, max: 0.7 });
     });
     it('keeps the current limits without a usable range', () => {
         expect(seedManualYLimits(null, current)).toEqual(current);

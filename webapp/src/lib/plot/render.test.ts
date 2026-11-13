@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import type { DataPoint } from './stream';
-import { computeValueRange, downsampleMinMax, fitTimeTicks, formatTimeTick, latestFinitePoint, selectTimeWindow, splitAtGaps, thresholdLabelBox, timeAxisTicks } from './render';
+import {
+    autoYRange,
+    computeValueRange,
+    downsampleMinMax,
+    fitTimeTicks,
+    formatAxisValue,
+    formatClock,
+    formatTimeTick,
+    latestFinitePoint,
+    nearestPoint,
+    selectTimeWindow,
+    splitAtGaps,
+    timeAxisTicks,
+    valueStats
+} from './render';
 
 const series = (values: number[], step = 1): DataPoint[] => values.map((value, i) => ({ timestamp: i * step, value }));
 
@@ -79,21 +93,39 @@ describe('time axis ticks', () => {
     });
 });
 
-describe('thresholdLabelBox', () => {
-    it('sits in the top margin, above the plot area', () => {
-        const box = thresholdLabelBox(80, 760, 30, 90);
-        expect(box).toEqual({ x: 80, y: 6, width: 102, height: 18 });
-        expect(box.y + box.height).toBeLessThanOrEqual(30);
+describe('value axis and readouts', () => {
+    it('picks a round Y range that covers the data', () => {
+        expect(autoYRange({ min: -4.8, max: 4.9 }, 4)).toEqual({ low: -10, high: 10, step: 5 });
+        expect(autoYRange({ min: 2, max: 2 }, 4)).toEqual({ low: 1.96, high: 2.04, step: 0.02 });
     });
-
-    it('never gets wider than the plot area or taller than the margin', () => {
-        const narrow = thresholdLabelBox(80, 120, 30, 90);
-        expect(narrow.x).toBe(80);
-        expect(narrow.width).toBe(40);
-        const flat = thresholdLabelBox(80, 760, 12, 90);
-        expect(flat.y).toBeGreaterThanOrEqual(0);
-        expect(flat.y + flat.height).toBeLessThanOrEqual(12);
-        expect(thresholdLabelBox(80, 60, 0, 90)).toEqual({ x: 80, y: 0, width: 0, height: 0 });
+    it('labels ticks with the decimals their step needs', () => {
+        expect(formatAxisValue(-5, 5)).toBe('−5');
+        expect(formatAxisValue(0.98, 0.01)).toBe('0.98');
+        expect(formatAxisValue(-0.0001, 0.5)).toBe('0.00');
+    });
+    it('formats a clock time to the millisecond', () => {
+        expect(formatClock(new Date(2026, 0, 2, 3, 4, 5, 67).getTime())).toBe('03:04:05.067');
+    });
+    it('finds the sample nearest to a time', () => {
+        const data = [10, 20, 30].map((timestamp) => ({ timestamp, value: timestamp }));
+        expect(nearestPoint([], 5)).toBeNull();
+        expect(nearestPoint(data, 0)?.value).toBe(10);
+        expect(nearestPoint(data, 24)?.value).toBe(20);
+        expect(nearestPoint(data, 26)?.value).toBe(30);
+        expect(nearestPoint(data, 99)?.value).toBe(30);
+    });
+    it('computes min, max and peak of a time window', () => {
+        const data = [1, -7, Number.NaN, 3, 9].map((value, i) => ({ timestamp: i, value }));
+        expect(valueStats(data, 0, 3)).toEqual({ min: -7, max: 3, peak: 7 });
+        expect(valueStats(data, 2, 2)).toBeNull();
+    });
+    it('downsamples an index range without copying the rest', () => {
+        const data = Array.from({ length: 1000 }, (_, i) => ({ timestamp: i, value: i }));
+        const reduced = downsampleMinMax(data, 10, 100, 900);
+        expect(reduced[0].value).toBe(100);
+        expect(reduced[reduced.length - 1].value).toBe(899);
+        expect(reduced.length).toBeLessThanOrEqual(20);
+        expect(downsampleMinMax(data, 10, 5, 9).map((point) => point.value)).toEqual([5, 6, 7, 8]);
     });
 });
 

@@ -1,14 +1,22 @@
 <script lang="ts">
+    import { onMount } from "svelte";
     import { readSession } from "$lib/config-store";
     import type { LabJackConfig } from "$lib/labjack-config";
     import type { ExportJob } from "$lib/plot/export-job.svelte";
     import {
-        defaultExportRange,
-        describeLocalTimeZone,
+        exportRangeInputs,
         formatBytes,
-        formatUtcPreview,
-        missingChannelsWarning
+        missingChannelsWarning,
+        recentDataReadyAt,
+        shortTimeZone
     } from "$lib/plot/export-form";
+    import { plotChannels } from "$lib/plot/units";
+
+    /** A time range in Unix ms. */
+    interface Range {
+        start: number;
+        end: number;
+    }
 
     /** Component props. See the `@component` block below. */
     interface Props {
@@ -16,34 +24,63 @@
         config: LabJackConfig;
         /** Channels ticked when the dialog opens. */
         channels: Iterable<number>;
+        /** What the plot shows, and the window of the last trigger capture, if any. */
+        ranges: { screen: Range; capture: Range | null };
         /** The export this dialog starts and shows. */
         job: ExportJob;
-        /** Called on Cancel, Cancel Download, Close or a backdrop click while idle. */
+        /** Called on Close, Cancel, Escape or a backdrop click while idle. */
         onclose: () => void;
     }
 
-    let { config, channels, job, onclose }: Props = $props();
+    let { config, channels, ranges, job, onclose }: Props = $props();
 
-    const range = defaultExportRange(new Date());
+    /** Range presets: what the plot shows, the last capture, or a span ending now. */
+    const presets = [
+        { id: "screen", label: "On screen", range: () => ranges.screen },
+        { id: "capture", label: "Last capture", range: () => ranges.capture },
+        { id: "5m", label: "5 min", range: () => ({ start: Date.now() - 300_000, end: Date.now() }) },
+        { id: "1h", label: "1 h", range: () => ({ start: Date.now() - 3_600_000, end: Date.now() }) }
+    ];
+
+    let dialog: HTMLDialogElement;
+    const initial = exportRangeInputs(ranges.screen.start, ranges.screen.end);
     /** Start as a `datetime-local` value (`YYYY-MM-DDTHH:mm:ss`, local time). */
-    let start = $state(range.start);
+    let start = $state(initial.start);
     /** End as a `datetime-local` value. */
-    let end = $state(range.end);
+    let end = $state(initial.end);
+    /** Preset the times came from; `""` once they were typed. */
+    let preset = $state("screen");
     /** Ticked channels. */
     let selected = $state.raw(new Set(channels));
-    /** Channels with noise filters in the config; the filtered-values box shows when any. */
-    const filteredChannels = config.sensor_settings.channels_enabled.filter(
-        (ch) => config.sensor_settings.filters?.[String(ch)]
-    );
-    /** "Include filtered values" box. On by default when a channel has filters. */
-    let includeFiltered = $state(Object.keys(config.sensor_settings.filters ?? {}).length > 0);
+    /** True when a channel has noise filters; the filtered-values box then shows, ticked. */
+    const hasFilters = Object.keys(config.sensor_settings.filters ?? {}).length > 0;
+    let includeFiltered = $state(hasFilters);
 
     const view = $derived(job.state);
     /** True from the save dialog until the download ends; the form is locked. */
     const exporting = $derived(view.s === "picking" || view.s === "running");
-    const warning = $derived(
-        view.s === "running" ? view.warning ?? "" : view.s === "done" ? missingChannelsWarning(view.missing) : ""
-    );
+    /** When the end of the range leaves the archive file still being written, if it has not. */
+    const readyAt = $derived(recentDataReadyAt(new Date(end).getTime(), Date.now(), config.rotate_secs));
+    /** The one line under the form: an error, missing channels, progress, or the archive delay. */
+    const note = $derived.by(() => {
+        if (view.s === "form" && view.error) return { text: view.error, tone: "text-error" };
+        const missing = view.s === "running" ? view.warning : view.s === "done" ? missingChannelsWarning(view.missing) : "";
+        if (missing) return { text: missing, tone: "text-warning" };
+        if (view.s === "running") return { text: formatBytes(view.received), tone: "text-soft" };
+        if (readyAt) return { text: `Recent data appears after ${readyAt}`, tone: "text-muted" };
+        return null;
+    });
+
+    /**
+     * Fills the times from a preset.
+     *
+     * @param id - Preset id.
+     * @param range - Its range, Unix ms.
+     */
+    function chooseRange(id: string, range: Range) {
+        ({ start, end } = exportRangeInputs(range.start, range.end));
+        preset = id;
+    }
 
     /**
      * Adds or removes a channel from the selection.
@@ -70,150 +107,125 @@
         await job.start({ config, start, end, channels: selected, includeFiltered }, readSession());
         if (job.state.s === "done" && job.state.missing.length === 0) onclose();
     }
+
+    onMount(() => dialog.showModal());
 </script>
 
 <!--
 @component
-Export Historical Data dialog of the plot page: start and end time (to the second, in
-the browser's time zone, with the UTC range shown), the channels, whether to include
-filtered values (shown when a channel has noise filters), errors and warnings, and the
-bytes received while downloading. The form values live here; the export itself and its
-state live in the `ExportJob` passed in. After a download that found no samples for
-some channels the dialog stays open and names them.
+Download dialog of the plot page: range presets (what the plot shows, the last trigger
+capture, the last 5 minutes or hour), start and end to the second in the browser's
+time zone, the channels, and whether to include filtered values (shown when a channel
+has noise filters). One line under the form shows an error, the channels without
+samples, the bytes received while downloading, or when data still in the open archive
+file can be exported. The form values live here; the export itself and its state live
+in the `ExportJob` passed in. After a download that found no samples for some channels
+the dialog stays open and names them. While downloading, only Cancel closes it.
 -->
-<div class="modal modal-open">
-    <div class="modal-box max-w-2xl">
-        <h3 class="font-bold text-lg text-base-content mb-4">Export Historical Data</h3>
-        <form class="space-y-5" onsubmit={submit}>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div class="form-control">
-                    <label class="label" for="export-start">
-                        <span class="label-text">Start Time</span>
-                    </label>
-                    <input
-                        id="export-start"
-                        type="datetime-local"
-                        class="input input-bordered"
-                        step="1"
-                        bind:value={start}
-                        max={end || undefined}
-                        required
-                        disabled={exporting}
-                    />
-                </div>
-                <div class="form-control">
-                    <label class="label" for="export-end">
-                        <span class="label-text">End Time</span>
-                    </label>
-                    <input
-                        id="export-end"
-                        type="datetime-local"
-                        class="input input-bordered"
-                        step="1"
-                        bind:value={end}
-                        min={start || undefined}
-                        required
-                        disabled={exporting}
-                    />
-                </div>
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+<dialog
+    bind:this={dialog}
+    class="m-auto w-[calc(100%-2rem)] max-w-3xl rounded-xl border border-line bg-base-300 p-0 text-base-content backdrop:bg-black/60"
+    aria-labelledby="export-title"
+    oncancel={(event) => {
+        event.preventDefault();
+        if (!exporting) onclose();
+    }}
+    onclick={(event) => {
+        if (event.target === dialog && !exporting) onclose();
+    }}
+    onclose={() => {
+        // A browser may close the dialog on a repeated Escape whatever `cancel` says.
+        if (exporting) dialog.showModal();
+        else onclose();
+    }}
+>
+    <form class="flex flex-col gap-5 p-5" onsubmit={submit}>
+        <h2 id="export-title" class="text-lg font-semibold">Download · {config.labjack_name}</h2>
+
+        <section class="panel flex flex-wrap items-center justify-between gap-3 p-4">
+            <div class="flex flex-wrap gap-2">
+                {#each presets as option}
+                    {@const range = option.range()}
+                    <button
+                        type="button"
+                        data-preset={option.id}
+                        class="btn-line {preset === option.id ? 'bg-secondary font-medium' : 'bg-base-300'}"
+                        aria-pressed={preset === option.id}
+                        disabled={exporting || !range}
+                        onclick={() => range && chooseRange(option.id, range)}
+                    >{option.label}</button>
+                {/each}
             </div>
-
-            <p class="text-sm text-base-content/70">
-                Times are in your browser's time zone, {describeLocalTimeZone()}.
-                {#if formatUtcPreview(start) && formatUtcPreview(end)}
-                    Requested range: {formatUtcPreview(start)} to {formatUtcPreview(end)}.
-                {/if}
-            </p>
-
-            <div>
-                <h4 class="font-semibold text-base-content mb-2">Channels</h4>
-                <div class="grid grid-cols-2 md:grid-cols-3 gap-2">
-                    {#each config.sensor_settings.channels_enabled as ch}
-                        <label class="flex items-center space-x-2 text-sm">
-                            <input
-                                type="checkbox"
-                                class="checkbox checkbox-warning checkbox-sm"
-                                checked={selected.has(ch)}
-                                onchange={(event) => toggle(ch, (event.target as HTMLInputElement).checked)}
-                                disabled={exporting}
-                            />
-                            <span>Channel {ch}</span>
-                        </label>
-                    {/each}
-                </div>
+            <div class="num flex flex-wrap items-center gap-2 text-sm">
+                <input
+                    id="export-start"
+                    type="datetime-local"
+                    class="field"
+                    aria-label="Start"
+                    step="1"
+                    bind:value={start}
+                    oninput={() => (preset = "")}
+                    max={end || undefined}
+                    required
+                    disabled={exporting}
+                />
+                <span class="text-muted">→</span>
+                <input
+                    id="export-end"
+                    type="datetime-local"
+                    class="field"
+                    aria-label="End"
+                    step="1"
+                    bind:value={end}
+                    oninput={() => (preset = "")}
+                    min={start || undefined}
+                    required
+                    disabled={exporting}
+                />
+                <span class="text-[13px] text-muted">{shortTimeZone()}</span>
             </div>
+        </section>
 
-            {#if filteredChannels.length > 0}
-                <label class="flex items-start gap-2 text-sm">
+        <section class="panel flex flex-col px-3 py-2" aria-label="Channels">
+            {#each plotChannels(config.sensor_settings) as channel}
+                <label class="flex min-h-11 cursor-pointer items-center gap-3 px-1 text-sm">
                     <input
                         type="checkbox"
-                        class="checkbox checkbox-success checkbox-sm mt-0.5"
+                        data-channel={channel.channel}
+                        class="h-[18px] w-[18px] accent-primary"
+                        checked={selected.has(channel.channel)}
+                        onchange={(event) => toggle(channel.channel, event.currentTarget.checked)}
+                        disabled={exporting}
+                    />
+                    {channel.name}
+                </label>
+            {/each}
+            {#if hasFilters}
+                <label class="flex min-h-11 cursor-pointer items-center gap-3 border-t border-line px-1 text-sm">
+                    <input
+                        id="export-filtered"
+                        type="checkbox"
+                        class="h-[18px] w-[18px] accent-primary"
                         bind:checked={includeFiltered}
                         disabled={exporting}
                     />
-                    <span>
-                        Include filtered values
-                        <span class="block text-xs text-base-content/60">
-                            Adds a <code>filtered_value</code> column computed on the box with the
-                            filters of channel{filteredChannels.length > 1 ? "s" : ""} {filteredChannels.join(", ")} (zero phase). Raw and
-                            calibrated values are exported as always.
-                        </span>
-                    </span>
+                    Filtered values
                 </label>
             {/if}
+        </section>
 
-            {#if view.s === "form" && view.error}
-                <div class="alert alert-error text-sm">
-                    <span>{view.error}</span>
-                </div>
+        <div class="flex flex-wrap items-center justify-end gap-3">
+            {#if note}
+                <span id="export-note" class="num mr-auto text-sm {note.tone}" role="status">{note.text}</span>
             {/if}
-
-            {#if warning}
-                <div class="alert alert-warning text-sm">
-                    <span>{warning}</span>
-                </div>
-            {/if}
-
-            {#if exporting || view.s === "done"}
-                {@const bytes = view.s === "running" ? view.received : view.s === "done" ? view.size : 0}
-                <div class="space-y-2">
-                    <!-- The exporter does not announce a size, so the bar has no real maximum. -->
-                    <progress class="progress progress-warning w-full" value={bytes} max={Math.max(bytes, 1)}></progress>
-                    <p class="text-sm text-base-content/70">Downloaded {formatBytes(bytes)}</p>
-                </div>
-            {/if}
-
-            <div class="modal-action">
-                <button
-                    type="button"
-                    class="btn btn-ghost"
-                    onclick={onclose}
-                >
-                    {exporting ? "Cancel Download" : view.s === "done" ? "Close" : "Cancel"}
-                </button>
-                <button
-                    type="submit"
-                    class="btn btn-warning"
-                    disabled={exporting}
-                >
-                    {exporting ? "Downloading..." : "Start Download"}
-                </button>
-            </div>
-        </form>
-    </div>
-    <div
-        class="modal-backdrop bg-black/40"
-        role="button"
-        tabindex="0"
-        onclick={() => {
-            // While downloading, only the Cancel Download button stops it.
-            if (!exporting) onclose();
-        }}
-        onkeydown={(event) => {
-            if (!exporting && (event.key === "Escape" || event.key === "Enter" || event.key === " ")) {
-                event.preventDefault();
-                onclose();
-            }
-        }}
-    ></div>
-</div>
+            <button id="export-close" type="button" class="btn-line" onclick={onclose}>
+                {exporting ? "Cancel" : "Close"}
+            </button>
+            <button id="export-download" type="submit" class="btn-main h-12 px-5" disabled={exporting}>
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 8L9 11.5 12.5 8M3 14.5h12"/></svg>
+                Download .csv
+            </button>
+        </div>
+    </form>
+</dialog>

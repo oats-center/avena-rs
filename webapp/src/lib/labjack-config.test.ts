@@ -7,6 +7,7 @@ import {
     newLabJackConfig,
     normalizeLabJackConfig,
     normalizeSensorSettings,
+    SENSOR_TYPES,
     sensorFormatForUnit,
     toggleChannel,
     validateConfig,
@@ -258,18 +259,72 @@ describe('calibration units on save', () => {
 });
 
 describe('sensor types', () => {
-    it('offers strain gauges in µε, mV/V and V', () => {
-        expect(findSensorType('strain')).toEqual({ format: 'strain', label: 'Strain gauge', units: ['µε', 'mV/V', 'V'] });
+    it('offers exactly voltage, geophone, strain gauge, earth pressure cell, soil moisture and custom', () => {
+        expect(SENSOR_TYPES.map((type) => type.label)).toEqual([
+            'Voltage', 'Geophone', 'Strain gauge', 'Earth pressure cell', 'Soil moisture', 'Custom'
+        ]);
+        expect(findSensorType('strain')).toEqual({ format: 'strain', label: 'Strain gauge', units: ['µε', 'mV/V'] });
         expect(findSensorType('pressure')?.units).toContain('kPa');
-        expect(findSensorType('nonsense')).toBeUndefined();
+        expect(findSensorType('temperature')).toBeUndefined();
     });
 
     it('picks the sensor type from the unit', () => {
         expect(sensorFormatForUnit('voltage', 'µε')).toBe('strain');
         expect(sensorFormatForUnit('voltage', 'kPa')).toBe('pressure');
         expect(sensorFormatForUnit('strain', 'V')).toBe('strain');
-        expect(sensorFormatForUnit('voltage', 'furlongs')).toBe('voltage');
+        expect(sensorFormatForUnit('voltage', 'mm/s')).toBe('geophone');
+        expect(sensorFormatForUnit('voltage', 'V')).toBe('custom');
+        expect(sensorFormatForUnit('voltage', 'furlongs')).toBe('custom');
         expect(sensorFormatForUnit('my-sensor', 'kPa')).toBe('my-sensor');
+    });
+
+    it('stores the chosen type whatever the unit, and keeps types it does not know', () => {
+        const saved = roundTrip({
+            channels_enabled: [0, 1, 2, 3],
+            data_formats: ['custom', 'moisture', 'temperature', 'geophone'],
+            measurement_units: ['kPa', 'µε', '°C', 'mm/s'],
+            calibrations: {
+                '0': { type: 'linear', a: 2, b: 0, unit: 'kPa' },
+                '1': { type: 'polynomial', coeffs: [0, 1, 2], unit: 'µε' },
+                '2': { type: 'linear', a: 100, b: 0, unit: '°C' },
+                '3': { type: 'linear', a: 35, b: 0, unit: 'mm/s', f0: 10, damping: 0.7 }
+            }
+        });
+        expect(saved.data_formats).toEqual(['custom', 'moisture', 'temperature', 'geophone']);
+        expect(saved.calibrations['3']).toEqual({ type: 'linear', a: 35, b: 0, unit: 'mm/s', f0: 10, damping: 0.7 });
+        expect(roundTrip(saved)).toEqual(saved);
+    });
+});
+
+describe('channel names', () => {
+    const sensor = {
+        channels_enabled: [0, 6],
+        channel_names: { '0': ' G1 ', '6': 'Strain top', '9': 'spare', '3': '  ', x: 'bad', '4': 7 }
+    };
+
+    it('round-trip through channel_names, trimmed, keyed by channel', () => {
+        const saved = roundTrip(sensor);
+        expect(saved.channel_names).toEqual({ '0': 'G1', '6': 'Strain top', '9': 'spare' });
+        expect(roundTrip(saved)).toEqual(saved);
+        expect(channelsOf(saved).map((row) => row.name)).toEqual(['G1', 'Strain top']);
+    });
+
+    it('are set and cleared through the rows, and survive switching a channel off and on', () => {
+        const s = normalizeSensorSettings(sensor);
+        const renamed = withChannels(s, channelsOf(s).map((row) => (row.channel === 0 ? { ...row, name: '' } : { ...row, name: 'Top' })));
+        expect(renamed.channel_names).toEqual({ '6': 'Top', '9': 'spare' });
+
+        const off = withChannels(renamed, toggleChannel(channelsOf(renamed), 6, renamed));
+        expect(off.channel_names).toEqual({ '6': 'Top', '9': 'spare' });
+        const on = withChannels(off, toggleChannel(channelsOf(off), 6, off));
+        expect(channelsOf(on).find((row) => row.channel === 6)?.name).toBe('Top');
+    });
+
+    it('leave no channel_names field when there is none', () => {
+        const s = normalizeSensorSettings({ channels_enabled: [0], channel_names: { '0': 'G1' } });
+        const cleared = withChannels(s, channelsOf(s).map(({ name: _name, ...row }) => row));
+        expect('channel_names' in cleared).toBe(false);
+        expect('channel_names' in normalizeSensorSettings({ channels_enabled: [0] })).toBe(false);
     });
 });
 
@@ -320,6 +375,13 @@ describe('channelsOf and withChannels', () => {
         const stored = JSON.parse(JSON.stringify(realisticConfig()));
         const loaded = normalizeLabJackConfig(JSON.parse(JSON.stringify(stored)))!;
         expect(JSON.parse(JSON.stringify(loaded))).toEqual(stored);
+
+        // No new field and the same key order, so the saved text is what it was.
+        expect(Object.keys(loaded.sensor_settings)).toEqual([
+            'scans_per_read', 'scan_rate_hz', 'channels_enabled', 'gains', 'data_formats',
+            'measurement_units', 'labjack_on_off', 'calibrations', 'filters'
+        ]);
+        expect(JSON.stringify(normalizeLabJackConfig(loaded), null, 2)).toBe(JSON.stringify(loaded, null, 2));
 
         const rewritten = withChannels(loaded.sensor_settings, channelsOf(loaded.sensor_settings));
         expect(JSON.parse(JSON.stringify({ ...loaded, sensor_settings: rewritten }))).toEqual(stored);
@@ -490,6 +552,33 @@ describe('validateConfig', () => {
         expect(errors.labjack_name).toBe('LabJack name is required');
         // A number box that was emptied gives null, which is not a valid number either.
         expect(validateConfig({ ...realisticConfig(), asset_number: null as unknown as number }, [])).toHaveProperty('asset_number');
+    });
+
+    it('rejects a scan rate above what the T7 streams at the gain and channel count', () => {
+        const at = (gains: number, scan_rate_hz: number, channels: number[]) => {
+            const c = realisticConfig();
+            c.sensor_settings = withChannels({ ...c.sensor_settings, gains, scan_rate_hz }, channels.map((channel) => ({ channel, format: 'voltage', calibration: { type: 'identity' as const } })));
+            return validateConfig(c, []);
+        };
+        expect(at(10, 1000, [0, 1, 2, 3])).toEqual({});
+        expect(at(10, 1400, [0, 1, 2, 3])).toEqual({});
+        expect(at(10, 2000, [0, 1, 2, 3])).toEqual({ scan_rate_hz: 'Max 1400 Hz at gain 10, 4 ch' });
+        expect(at(100, 200, [0, 1, 2, 3])).toEqual({});
+        expect(at(100, 400, [0, 1, 2, 3])).toEqual({ scan_rate_hz: 'Max 315 Hz at gain 100, 4 ch' });
+        expect(at(1, 12501, [0, 1, 2, 3, 4, 5])).toEqual({ scan_rate_hz: 'Max 12500 Hz at gain 1, 6 ch' });
+    });
+
+    it('rejects gain 1000 with more than one channel, and gains the T7 does not offer', () => {
+        const withGain = (gains: number, channels_enabled: number[]) => {
+            const c = realisticConfig();
+            c.sensor_settings = normalizeSensorSettings({ ...c.sensor_settings, gains, channels_enabled });
+            return validateConfig(c, []);
+        };
+        expect(withGain(1000, [6])).toEqual({});
+        expect(withGain(1000, [5, 6])).toEqual({ gains: 'Gain 1000 supports one channel' });
+        expect(withGain(3, [6])).toEqual({ gains: 'Gain must be 1, 10, 100 or 1000' });
+        // A stored odd gain loads as it is; only a save rewrites it.
+        expect(normalizeSensorSettings({ gains: 3 }).gains).toBe(3);
     });
 
     it('rejects max channels at or below an enabled channel', () => {

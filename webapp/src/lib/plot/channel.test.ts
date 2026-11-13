@@ -1,19 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
-    channelStatusLabel,
     DEFAULT_TRIGGER_SETTINGS,
-    defaultAxisSettings,
+    MAX_BUFFER_POINTS,
+    WINDOW_PRESETS_SEC,
+    defaultWindowSec,
     deriveAutoTimeWindowSec,
+    inputRangeVolts,
     isTriggerMode,
     pickInitialPlotChannels,
     requiredBufferPoints,
     snapshotKeepMs,
-    snapshotRateHz,
     streamProblemText,
     togglePlotSelection,
-    plotChannelLimit
+    plotChannelLimit,
+    windowSupported
 } from './channel';
-import type { TriggerCapture } from './trigger';
 
 describe('deriveAutoTimeWindowSec', () => {
     it('shows about 1000 samples, at least 0.05 s', () => {
@@ -29,8 +30,7 @@ describe('deriveAutoTimeWindowSec', () => {
 });
 
 describe('default settings', () => {
-    it('starts in auto Y with -1..1 limits and a rising trigger at 0', () => {
-        expect(defaultAxisSettings(0.5)).toEqual({ autoY: true, yMin: -1, yMax: 1, xWindowSec: 0.5, invertX: false, invertY: false });
+    it('starts with a rising trigger at 0, 40 % into the window', () => {
         expect(DEFAULT_TRIGGER_SETTINGS).toEqual({ type: 'rising', level: 0, preTriggerPercent: 40, hysteresis: null });
     });
 });
@@ -66,18 +66,30 @@ describe('plot selection', () => {
     });
 });
 
-describe('requiredBufferPoints', () => {
-    const axis = defaultAxisSettings(1);
-    it('covers twice the auto window with 10 % and one read of headroom', () => {
-        expect(requiredBufferPoints(1000, 100, 1, [])).toBe(Math.ceil(1000 * 2 * 1.1) + 100);
-        expect(requiredBufferPoints(1000, 0, 1, [])).toBe(Math.ceil(1000 * 2 * 1.1) + 1);
+describe('time window and buffer', () => {
+    it('starts with the longest preset within about 1000 samples', () => {
+        expect(defaultWindowSec(100)).toBe(5);
+        expect(defaultWindowSec(500)).toBe(1);
+        expect(defaultWindowSec(10000)).toBe(0.1);
+        expect(defaultWindowSec(50000)).toBe(0.1);
     });
-    it('grows with a wider X window, which is also the capture window', () => {
-        expect(requiredBufferPoints(1000, 1, 1, [{ axis: { ...axis, xWindowSec: 5 } }])).toBe(Math.ceil(1000 * 10 * 1.1) + 1);
+    it('offers every preset from 100 Hz to 10 kHz, and drops the longest above the cap', () => {
+        for (const rate of [100, 500, 1000, 10000]) {
+            for (const preset of WINDOW_PRESETS_SEC) expect(windowSupported(rate, preset)).toBe(true);
+        }
+        expect(windowSupported(20000, 30)).toBe(false);
+        expect(windowSupported(20000, 5)).toBe(true);
     });
-    it('uses at least 0.1 s per channel X window', () => {
-        expect(requiredBufferPoints(1000, 1, 0.01, [{ axis: { ...axis, xWindowSec: 0.01 } }]))
-            .toBe(Math.ceil(1000 * 0.2 * 1.1) + 1);
+    it('keeps 1.25 windows with 10 % and two reads of headroom', () => {
+        expect(requiredBufferPoints(1000, 100, 5)).toBe(Math.ceil(1000 * 5 * 1.25 * 1.1) + 200);
+        expect(requiredBufferPoints(1000, 0, 5)).toBe(Math.ceil(1000 * 5 * 1.25 * 1.1) + 2);
+    });
+    it('keeps at least 2000 samples for a short window', () => {
+        expect(requiredBufferPoints(100, 10, 0.1)).toBe(2200 + 20);
+    });
+    it('never exceeds the memory cap, which still covers every supported window', () => {
+        expect(requiredBufferPoints(10000, 1000, 30)).toBe(MAX_BUFFER_POINTS);
+        expect(MAX_BUFFER_POINTS).toBeGreaterThanOrEqual(10000 * 30 * 1.25);
     });
 });
 
@@ -89,24 +101,11 @@ describe('snapshotKeepMs', () => {
 });
 
 describe('labels', () => {
-    it('describes the channel state', () => {
+    it('knows the trigger modes and the input range of each gain', () => {
         expect(isTriggerMode('free_run')).toBe(false);
         expect(isTriggerMode('trigger_normal')).toBe(true);
-        const capture: TriggerCapture = {
-            data: [], triggerTime: 5, startTime: 4, endTime: 6, preWindowSec: 0.001, postWindowSec: 0.001, complete: true
-        };
-        expect(channelStatusLabel('free_run', { kind: 'running' })).toBe('Running');
-        expect(channelStatusLabel('trigger_normal', { kind: 'prebuffering' })).toBe('Pre-buffering');
-        expect(channelStatusLabel('trigger_normal', { kind: 'armed' })).toBe('Waiting');
-        expect(channelStatusLabel('trigger_single', { kind: 'collecting', capture })).toBe('Collecting');
-        // A complete capture: single-shot has stopped, normal is still looking.
-        expect(channelStatusLabel('trigger_single', { kind: 'holding', capture })).toBe('Holding');
-        expect(channelStatusLabel('trigger_normal', { kind: 'holding', capture })).toBe('Triggered');
-    });
-    it('computes the snapshot rate', () => {
-        expect(snapshotRateHz([])).toBe(0);
-        expect(snapshotRateHz([{ timestamp: 0, value: 0 }])).toBe(0);
-        expect(snapshotRateHz([{ timestamp: 0, value: 0 }, { timestamp: 1, value: 0 }, { timestamp: 2, value: 0 }])).toBe(1000);
+        expect([1, 10, 100, 1000].map(inputRangeVolts)).toEqual([10, 1, 0.1, 0.01]);
+        expect(inputRangeVolts(0)).toBe(10);
     });
     it('summarises stream problems', () => {
         const none = { dropped: 3, gaps: 0, resets: 0, skipped: 0, decodeErrors: 0 };

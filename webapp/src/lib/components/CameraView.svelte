@@ -29,7 +29,7 @@ is visible, so the box connects to the camera only while someone is watching. Wh
     });
 </script>
 
-<div class="relative aspect-[7/4] overflow-hidden rounded-box bg-black shadow-xl">
+<div class="relative aspect-[7/4] overflow-hidden rounded-xl bg-black">
     <video
         bind:this={video}
         class="h-full w-full transition-opacity"
@@ -40,6 +40,6 @@ is visible, so the box connects to the camera only while someone is watching. Wh
         ondblclick={() => video.requestFullscreen()}
     ></video>
     {#if !live}
-        <span class="loading loading-spinner loading-lg absolute inset-0 m-auto text-white"></span>
+        <span class="spinner absolute inset-0 m-auto text-white"></span>
     {/if}
 </div>

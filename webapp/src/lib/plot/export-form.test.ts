@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
     buildExportRequest,
-    defaultExportRange,
+    exportRangeInputs,
     formatBytes,
-    formatUtcPreview,
     missingChannelsWarning,
+    recentDataReadyAt,
+    shortTimeZone,
     toLocalInputValue,
     toRfc3339
 } from './export-form';
@@ -12,16 +13,25 @@ import {
 describe('export form helpers', () => {
     it('formats local input values to the second', () => {
         expect(toLocalInputValue(new Date(2026, 0, 2, 3, 4, 5))).toBe('2026-01-02T03:04:05');
-        const range = defaultExportRange(new Date(2026, 0, 2, 3, 4, 5));
-        expect(range).toEqual({ start: '2026-01-02T03:02:05', end: '2026-01-02T03:04:05' });
+        // A 100 ms capture is rounded outward to whole seconds.
+        const t = new Date(2026, 0, 2, 3, 4, 5, 400).getTime();
+        expect(exportRangeInputs(t, t + 100)).toEqual({ start: '2026-01-02T03:04:05', end: '2026-01-02T03:04:06' });
+        expect(shortTimeZone(new Date(t)).length).toBeGreaterThan(0);
     });
     it('converts to UTC', () => {
         const local = toLocalInputValue(new Date(Date.UTC(2026, 8, 28, 12, 0, 5)));
         expect(toRfc3339(local)).toBe('2026-09-28T12:00:05.000Z');
-        expect(formatUtcPreview(local)).toBe('2026-09-28 12:00:05 UTC');
-        expect(formatUtcPreview('')).toBe('');
-        expect(formatUtcPreview('nonsense')).toBe('');
         expect(() => toRfc3339('nonsense')).toThrow();
+    });
+    it('tells when data in the open archive file can be exported', () => {
+        // 300 s files; they close on multiples of 5 minutes since the epoch.
+        const at = (h: number, m: number, sec = 0) => new Date(2026, 0, 2, h, m, sec).getTime();
+        const now = at(12, 32, 10);
+        expect(recentDataReadyAt(at(12, 31), now, 300)).toBe('12:35');
+        expect(recentDataReadyAt(at(13, 0), now, 300)).toBe('12:35');
+        expect(recentDataReadyAt(at(12, 30), now, 300)).toBe('12:35');
+        expect(recentDataReadyAt(at(12, 29, 59), now, 300)).toBeNull();
+        expect(recentDataReadyAt(at(12, 32), now, 45)).toMatch(/^12:32:\d\d$/);
     });
     it('formats sizes', () => {
         expect(formatBytes(512)).toBe('512 B');

@@ -76,3 +76,39 @@ export function channelUnitInfo(settings: ChannelFields | null | undefined, chan
     const row = settings ? channelsOf(settings).find((candidate) => candidate.channel === channel) : undefined;
     return describeChannelUnit(row?.calibration ?? { type: 'identity' }, row?.unit);
 }
+
+/** One enabled channel as the plot page lists it, from {@link plotChannels}. */
+export interface PlotChannel {
+    /** LabJack channel number. */
+    channel: number;
+    /** Name shown in the rail, tiles and readouts. */
+    name: string;
+    /** Unit of the plotted values. */
+    unit: string;
+    /** Name of the CSS variable with the channel's colour, e.g. `--s0`. */
+    colorVar: string;
+}
+
+/**
+ * Returns the name a channel is shown by: its configured name, else `AIN<n>`.
+ *
+ * @param row - The channel's row from `channelsOf`.
+ */
+export function channelName(row: { channel: number }): string {
+    return (row as { name?: string }).name?.trim() || `AIN${row.channel}`;
+}
+
+/**
+ * Lists the enabled channels of a config for the plot page, sorted by channel number.
+ * Colours go by position in the list (`--s0` to `--s7`, then again from `--s0`).
+ *
+ * @param settings - `sensor_settings` of the config.
+ */
+export function plotChannels(settings: ChannelFields): PlotChannel[] {
+    return channelsOf(settings).map((row, index) => ({
+        channel: row.channel,
+        name: channelName(row),
+        unit: describeChannelUnit(row.calibration, row.unit).unit,
+        colorVar: `--s${index % 8}`
+    }));
+}

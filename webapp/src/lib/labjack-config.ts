@@ -16,6 +16,7 @@ import {
     type ChannelFilterMap,
     type ChannelFilterSettings
 } from "./filter-settings";
+import { GAINS, maxScanRate, streamGain } from "./rate-limit";
 
 /** `sensor_settings` of a LabJack config document. */
 export interface SensorSettings {
@@ -25,11 +26,15 @@ export interface SensorSettings {
     scan_rate_hz: number;
     /** Analog inputs to stream (`AIN<n>`). */
     channels_enabled: number[];
-    /** Edited in the webapp but not used by the streamer. */
+    /**
+     * Input gain: 1, 10, 100 or 1000 (see `rate-limit.ts`). An older value outside
+     * that list is kept as read and treated as 1 until the config is saved.
+     */
     gains: number;
     /**
      * Sensor type of each enabled channel (see {@link SENSOR_TYPES}), same order as
-     * `channels_enabled`. Label only.
+     * `channels_enabled`. Chosen in the setup screen; it decides which parameters the
+     * screen shows, not how values are converted.
      */
     data_formats: string[];
     /**
@@ -47,6 +52,11 @@ export interface SensorSettings {
      * Absent when no channel has a filter on.
      */
     filters?: ChannelFilterMap;
+    /**
+     * Display name per channel, keyed by channel number as a string, e.g.
+     * `{ "0": "G1" }`. Absent when no channel has a name.
+     */
+    channel_names?: Record<string, string>;
 }
 
 /** One LabJack config document. */
@@ -100,7 +110,8 @@ export const DEFAULT_SENSOR_SETTINGS: Readonly<SensorSettings> = Object.freeze({
  * the values in {@link DEFAULT_SENSOR_SETTINGS}. The per-channel fields are read with
  * {@link channelsOf} and written back with {@link withChannels}, so the result follows
  * the rules given there whatever the input looked like. `filters` is cleaned with
- * `normalizeFilterMap`.
+ * `normalizeFilterMap`, and `channel_names` keeps its non-blank strings under
+ * channel-number keys.
  *
  * @param rawSensor - Parsed `sensor_settings` from KV or from the edit modal. May be
  *   `undefined` or partial.
@@ -122,7 +133,8 @@ export function normalizeSensorSettings(rawSensor: any): SensorSettings {
         labjack_on_off: Boolean(rawSensor?.labjack_on_off),
         calibrations:
             rawSensor?.calibrations && typeof rawSensor.calibrations === "object" ? rawSensor.calibrations : {},
-        filters: normalizeFilterMap(rawSensor?.filters)
+        filters: normalizeFilterMap(rawSensor?.filters),
+        channel_names: normalizeNames(rawSensor?.channel_names)
     };
     return withChannels(base, channelsOf(base));
 }
@@ -180,27 +192,50 @@ export function newLabJackConfig(): LabJackConfig {
     })!;
 }
 
+/**
+ * Cleans a `channel_names` map.
+ *
+ * @param raw - Stored value, possibly missing or malformed.
+ * @returns A new map of the trimmed, non-blank string names whose key is a channel
+ *   number; empty when there is none.
+ */
+function normalizeNames(raw: unknown): Record<string, string> {
+    const names: Record<string, string> = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return names;
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (/^\d+$/.test(key) && typeof value === "string" && value.trim() !== "") {
+            names[String(Number(key))] = value.trim();
+        }
+    }
+    return names;
+}
+
 /** A kind of sensor offered for a channel, stored in `data_formats`. */
 export interface SensorType {
     /** Value stored in `data_formats`. */
     format: string;
     /** Name shown in the config form. */
     label: string;
-    /** Units offered for a calibrated channel of this type; the first is the default. */
+    /**
+     * Units a channel of this type is calibrated to; the first is what the setup
+     * screen's preset produces. Empty for `custom`, whose unit is typed.
+     */
     units: string[];
 }
 
 /**
- * Sensor types offered in the config form. A channel whose calibration is identity is
- * in volts whatever its type.
+ * Sensor types offered in the setup screen. `voltage` is the raw reading (identity
+ * calibration); the others convert it (see `sensor-presets.ts`). A stored type that is
+ * not listed here (older configs have `temperature`, `current` and `resistance`) is
+ * kept and edited like `custom`.
  */
 export const SENSOR_TYPES: readonly SensorType[] = Object.freeze([
-    { format: "voltage", label: "Voltage", units: ["V", "mV"] },
-    { format: "strain", label: "Strain gauge", units: ["µε", "mV/V", "V"] },
-    { format: "pressure", label: "Pressure", units: ["kPa", "Pa", "bar", "PSI"] },
-    { format: "temperature", label: "Temperature", units: ["°C"] },
-    { format: "current", label: "Current", units: ["A", "mA"] },
-    { format: "resistance", label: "Resistance", units: ["Ω"] }
+    { format: "voltage", label: "Voltage", units: ["V"] },
+    { format: "geophone", label: "Geophone", units: ["mm/s"] },
+    { format: "strain", label: "Strain gauge", units: ["µε", "mV/V"] },
+    { format: "pressure", label: "Earth pressure cell", units: ["kPa", "Pa", "bar", "PSI"] },
+    { format: "moisture", label: "Soil moisture", units: ["% VWC"] },
+    { format: "custom", label: "Custom", units: [] }
 ]);
 
 /**
@@ -214,21 +249,20 @@ export function findSensorType(format: string | undefined): SensorType | undefin
 }
 
 /**
- * Picks the `data_formats` value that matches a calibrated channel's unit.
+ * Picks the sensor type of a calibrated channel.
  *
- * Keeps `format` when its sensor type offers `unit`, or when `format` is not a known
- * type (a custom value from KV is left alone). Otherwise returns the first sensor type
- * that offers `unit`, or `format` unchanged when none does.
+ * The stored type is kept, whatever the unit. Only `voltage` (or nothing), which cannot
+ * describe a calibrated channel, is replaced: by the first type that offers `unit`,
+ * else by `custom`. This is how configs written before the type was chosen explicitly
+ * get one.
  *
  * @param format - Current `data_formats` entry.
- * @param unit - Unit of the channel's calibration.
+ * @param unit - Unit of the channel's calibration; `""` when it has none.
  * @returns The sensor type format to store.
  */
 export function sensorFormatForUnit(format: string | undefined, unit: string): string {
-    const current = findSensorType(format);
-    if (format && !current) return format;
-    if (current?.units.includes(unit)) return current.format;
-    return SENSOR_TYPES.find((type) => type.units.includes(unit))?.format ?? format ?? "voltage";
+    if (format && format !== "voltage") return format;
+    return SENSOR_TYPES.find((type) => type.format !== "voltage" && type.units.includes(unit))?.format ?? "custom";
 }
 
 /** Everything configured for one enabled channel, from {@link channelsOf}. */
@@ -248,11 +282,13 @@ export interface ChannelConfig {
     unit?: string;
     /** Noise filters that are on; absent when none is. */
     filters?: ChannelFilterSettings;
+    /** Display name from `channel_names`; absent when the channel has none. */
+    name?: string;
 }
 
 /** The per-channel fields of `sensor_settings`; only `channels_enabled` is required. */
 export type ChannelFields = Pick<SensorSettings, "channels_enabled"> &
-    Partial<Pick<SensorSettings, "data_formats" | "measurement_units" | "calibrations" | "filters">>;
+    Partial<Pick<SensorSettings, "data_formats" | "measurement_units" | "calibrations" | "filters" | "channel_names">>;
 
 /**
  * Reads the per-channel fields of `sensor_settings` as one row per enabled channel.
@@ -263,8 +299,8 @@ export type ChannelFields = Pick<SensorSettings, "channels_enabled"> &
  * calibration is identity. Each calibration is normalized and given its unit from
  * `resolveCalibrationUnit` (`V` for identity, else its own unit, else a non-`V`
  * `measurement_units` entry from an older config), so `row.unit` and
- * `row.calibration.unit` agree. Calibrations and filters of channels that are not
- * enabled are not returned.
+ * `row.calibration.unit` agree. Calibrations, filters and names of channels that are
+ * not enabled are not returned.
  *
  * @param s - Sensor settings, or just their per-channel fields.
  * @returns New rows; nothing in `s` is shared or modified.
@@ -277,12 +313,14 @@ export function channelsOf(s: ChannelFields): ChannelConfig[] {
         const calibration = normalizeCalibration(s.calibrations?.[String(channel)]);
         const unit = resolveCalibrationUnit(calibration, s.measurement_units?.[index]);
         const filters = normalizeChannelFilters(s.filters?.[String(channel)]);
+        const name = normalizeNames(s.channel_names)[String(channel)];
         rows.set(channel, {
             channel,
             format: s.data_formats?.[index] || "voltage",
             calibration: unit === undefined ? calibration : { ...calibration, unit },
             ...(unit !== undefined && { unit }),
-            ...(filters && { filters })
+            ...(filters && { filters }),
+            ...(name && { name })
         });
     });
     return [...rows.values()].sort((a, b) => a.channel - b.channel);
@@ -290,8 +328,8 @@ export function channelsOf(s: ChannelFields): ChannelConfig[] {
 
 /**
  * Writes channel rows into sensor settings. This is the only writer of
- * `channels_enabled`, `data_formats`, `measurement_units`, `calibrations` and `filters`,
- * and it keeps these rules:
+ * `channels_enabled`, `data_formats`, `measurement_units`, `calibrations`, `filters` and
+ * `channel_names`, and it keeps these rules:
  *
  * - `channels_enabled` is sorted and has no duplicates (the first row of a channel
  *   wins); `data_formats` and `measurement_units` have exactly one entry per enabled
@@ -301,16 +339,17 @@ export function channelsOf(s: ChannelFields): ChannelConfig[] {
  *   `measurement_units` for older readers. A calibrated channel with no unit at all
  *   keeps its calibration without `unit` and gets `V` in `measurement_units`;
  *   {@link channelsMissingUnit} reports it and the form does not save it.
- * - A calibrated channel's sensor type is moved to one that offers its unit (see
- *   {@link sensorFormatForUnit}).
+ * - The sensor type is stored as given. Only a calibrated channel still typed
+ *   `voltage` gets a type from its unit (see {@link sensorFormatForUnit}).
  * - Every enabled channel has a calibration entry (identity when none was given). An
  *   `id` from an older config is kept.
- * - Calibrations and filters of channels that are NOT in `rows` are kept as they are
- *   in `s`. A disabled channel so keeps its setup, and enabling it again brings the
+ * - Calibrations, filters and names of channels that are NOT in `rows` are kept as
+ *   they are in `s`. A disabled channel so keeps its setup, and enabling it again brings the
  *   setup back (see {@link toggleChannel}). The streamer and the plots only look up
  *   enabled channels, so the extra entries are inert.
  * - `filters` holds only channels with a filter on, and is absent when there is none,
- *   so a config without filters keeps its shape.
+ *   so a config without filters keeps its shape. The same holds for `channel_names`
+ *   and channels with a name.
  *
  * @param s - Sensor settings to take every other field from.
  * @param rows - Channels to enable, in any order.
@@ -323,6 +362,7 @@ export function withChannels(s: SensorSettings, rows: ChannelConfig[]): SensorSe
 
     const calibrations = { ...s.calibrations };
     const allFilters = { ...s.filters };
+    const names = normalizeNames(s.channel_names);
     const data_formats: string[] = [];
     const measurement_units: string[] = [];
     for (const row of sorted) {
@@ -331,21 +371,25 @@ export function withChannels(s: SensorSettings, rows: ChannelConfig[]): SensorSe
         const unit = resolveCalibrationUnit(calibration, row.unit);
         calibrations[key] = unit === undefined ? calibration : { ...calibration, unit };
         const format = row.format || "voltage";
-        data_formats.push(calibration.type !== "identity" && unit ? sensorFormatForUnit(format, unit) : format);
+        data_formats.push(calibration.type === "identity" ? format : sensorFormatForUnit(format, unit ?? ""));
         measurement_units.push(unit ?? RAW_UNIT);
         const filters = normalizeChannelFilters(row.filters);
         if (filters) allFilters[key] = filters;
         else delete allFilters[key];
+        const name = row.name?.trim();
+        if (name) names[key] = name;
+        else delete names[key];
     }
 
-    const { filters: _replaced, ...rest } = s;
+    const { filters: _replaced, channel_names: _renamed, ...rest } = s;
     return {
         ...rest,
         channels_enabled: sorted.map((row) => row.channel),
         data_formats,
         measurement_units,
         calibrations,
-        ...(Object.keys(allFilters).length > 0 && { filters: allFilters })
+        ...(Object.keys(allFilters).length > 0 && { filters: allFilters }),
+        ...(Object.keys(names).length > 0 && { channel_names: names })
     };
 }
 
@@ -353,9 +397,9 @@ export function withChannels(s: SensorSettings, rows: ChannelConfig[]): SensorSe
  * Enables a channel that is off, or disables one that is on.
  *
  * A newly enabled channel starts as raw volts (`voltage`, identity, `V`), unless
- * `stored` still holds a calibration or filters from when the channel was last enabled
- * (see {@link withChannels}); those are restored. The sensor type is not stored for
- * disabled channels; `withChannels` picks it again from the calibration's unit.
+ * `stored` still holds a calibration, filters or a name from when the channel was last
+ * enabled (see {@link withChannels}); those are restored. The sensor type is not stored
+ * for disabled channels; `withChannels` picks it again from the calibration's unit.
  *
  * @param rows - Enabled channels.
  * @param channel - Channel to switch.
@@ -408,8 +452,9 @@ export function duplicateErrors(c: LabJackConfig, others: Iterable<LabJackConfig
  *
  * Requires a name and an asset number not used by another LabJack, whether adding or
  * editing (see {@link duplicateErrors}); asset number, rotate interval, scans per read,
- * scan rate and gains above 0; max channels from 1 to 16 and above every enabled
- * channel; non-empty NATS root and stream; at least one enabled channel; and a unit for
+ * and scan rate above 0; a gain of 1, 10, 100 or 1000 that can stream the enabled
+ * channels, and a scan rate the T7 reaches at that gain and channel count (see
+ * `maxScanRate`); max channels from 1 to 16 and above every enabled channel; non-empty NATS root and stream; at least one enabled channel; and a unit for
  * every calibrated channel. Site, box and source are not checked.
  *
  * @param c - Config to check.
@@ -426,6 +471,8 @@ export function validateConfig(c: LabJackConfig, others: Iterable<LabJackConfig>
     };
     const beyond = s.channels_enabled.filter((ch) => ch >= c.max_channels);
     const missingUnit = channelsMissingUnit(s);
+    const count = s.channels_enabled.length;
+    const maxRate = maxScanRate(s.gains, count);
 
     need("labjack_name", (c.labjack_name ?? "").trim() !== "", "LabJack name is required");
     need("asset_number", c.asset_number > 0, "Asset number must be greater than 0");
@@ -436,7 +483,9 @@ export function validateConfig(c: LabJackConfig, others: Iterable<LabJackConfig>
     need("nats_stream", (c.nats_stream ?? "").trim() !== "", "NATS stream is required");
     need("scans_per_read", s.scans_per_read > 0, "Scans per read must be greater than 0");
     need("scan_rate_hz", s.scan_rate_hz > 0, "Scan rate must be greater than 0");
-    need("gains", s.gains > 0, "Gains must be greater than 0");
+    need("scan_rate_hz", maxRate === null || s.scan_rate_hz <= maxRate, `Max ${maxRate} Hz at gain ${streamGain(s.gains)}, ${count} ch`);
+    need("gains", (GAINS as readonly number[]).includes(s.gains), "Gain must be 1, 10, 100 or 1000");
+    need("gains", maxRate !== null, "Gain 1000 supports one channel");
     need("channels_enabled", s.channels_enabled.length > 0, "At least one channel must be enabled");
     need("calibration_units", missingUnit.length === 0, `Choose the unit of the calibration on channel ${missingUnit.join(", ")}.`);
     return errors;

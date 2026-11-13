@@ -2,10 +2,10 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Design tokens. Surfaces and text come from the daisyUI theme in tailwind.config.js;
-   these are the values the theme does not carry. Canvas code reads them with
-   getComputedStyle. */
+/* Design tokens. The palette is in tailwind.config.js; these are the values canvas
+   code reads with getComputedStyle. */
 :root {
+  color-scheme: dark;
   --line: #262c35;      /* card and divider borders */
   --edge: #2c333d;      /* control borders, pressed segment */
   --muted: #9aa3af;     /* labels */
@@ -31,6 +31,10 @@
   .btn-main { @apply inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-content disabled:opacity-50; }
   .btn-line { @apply inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-edge px-4 text-sm text-base-content disabled:opacity-50; }
   .btn-icon { @apply grid h-11 w-11 place-items-center rounded-lg text-soft hover:text-base-content; }
+  /* Busy indicator. */
+  .spinner { @apply inline-block h-8 w-8 animate-spin rounded-full border-2 border-edge border-t-primary; }
   /* Numbers. */
   .num { @apply font-mono tabular-nums; }
 }
+
+body { @apply bg-base-300 font-sans text-base-content; }
