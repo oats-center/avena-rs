@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount, onDestroy, untrack } from "svelte";
+    import { replaceState } from "$app/navigation";
     import { page } from "$app/stores";
     import { env } from "$env/dynamic/public";
     import { configStore, readSession, sharedConnection } from "$lib/config-store";
@@ -24,9 +25,17 @@
     import type { ChannelView } from "$lib/plot/channel-view.svelte";
     import { ExportJob } from "$lib/plot/export-job.svelte";
     import { LiveFeed } from "$lib/plot/live-feed.svelte";
-    import { valueStats, type PlotAxis, type PlotSeries } from "$lib/plot/render";
+    import {
+        DEFLECTION_UNIT,
+        captureDeflection,
+        deflectionAvailable,
+        deflectionTrace,
+        peakOf
+    } from "$lib/plot/quantity";
+    import { formatClock, valueStats, type PlotAxis, type PlotSeries } from "$lib/plot/render";
     import { scopeStatusText } from "$lib/plot/scope.svelte";
     import { plotChannels, type PlotChannel } from "$lib/plot/units";
+    import { decodePlotState, encodePlotState, type PlotUrlState } from "$lib/plot/url-state";
 
     /**
      * Decoding time allowed per animation frame, in ms. At least one batch per channel
@@ -40,6 +49,8 @@
      * animation frames (a background tab), in ms.
      */
     const BACKGROUND_PUMP_INTERVAL_MS = 1000;
+    /** How long the settings rest before they are written to the URL, in ms. */
+    const URL_WRITE_DELAY_MS = 250;
     /** Mode buttons of the toolbar, with their keyboard shortcut. */
     const MODES: { mode: ChannelPlotMode; label: string; key: string }[] = [
         { mode: "free_run", label: "Run", key: "r" },
@@ -106,6 +117,10 @@
     let stackedChosen = $state<boolean>(false);
     /** The plot, asked for the Y range on screen when autoscale is turned off. */
     let plot = $state<ReturnType<typeof ScopePlot> | undefined>();
+    /** Whether the plot shows its two time cursors. */
+    let showCursors = $state<boolean>(false);
+    /** The Y scale popover, closed by Escape and by a press outside it. */
+    let yScale = $state<HTMLDetailsElement | undefined>();
 
     /** Mode, time window, trigger and capture shared by all channels. */
     const scope = $derived(feed?.scope ?? null);
@@ -118,41 +133,92 @@
             return view ? [{ ...channel, view }] : [];
         })
     );
-    /** One row per channel: chosen, or forced because the shown channels differ in unit. */
-    const mixedUnits = $derived(shown.some((channel) => channel.unit !== shown[0].unit));
-    const stacked = $derived(stackedChosen || mixedUnits);
     const triggerMode = $derived(scope !== null && isTriggerMode(scope.mode));
     /** The trigger source and its unit, for the level input. */
     const source = $derived(shown.find((channel) => channel.channel === scope?.source));
+    /** The capture on screen: a stored one being viewed, else the acquisition's; `null` for live traces. */
+    const frame = $derived(scope?.viewed ?? scope?.frame ?? null);
+    /** True while a stored capture is on screen instead of the acquisition. */
+    const viewing = $derived(scope?.viewed != null);
+    /** The channels on screen: those of the stored capture while one is viewed, else the shown ones. */
+    const onScreen = $derived(
+        scope?.viewed
+            ? channels.flatMap((channel) => {
+                  const view = scope.viewed?.data.has(channel.channel) ? feed?.views.get(channel.channel) : undefined;
+                  return view ? [{ ...channel, view }] : [];
+              })
+            : shown
+    );
+    /** True when the capture on screen is complete: a stored one, or the acquisition's once settled. */
+    const complete = $derived(viewing || scope?.status === "triggered" || scope?.status === "held");
+    /** Whether the Deflection button can be chosen (see `deflectionAvailable`). */
+    const canDeflect = $derived(scope !== null && deflectionAvailable(triggerMode, scope.windowSec));
+    /** Whether geophone channels are drawn as deflection where the capture allows it. */
+    const deflectionChosen = $derived(scope?.quantity === "deflection" && (canDeflect || viewing));
+    /**
+     * Deflection in µm of every geophone channel of a complete capture, for the tiles
+     * and the plot. Worked out once per capture, not per frame.
+     */
+    const deflections = $derived.by(() => {
+        const result = new Map<number, Float64Array>();
+        if (!frame || !complete) return result;
+        for (const channel of onScreen) {
+            const values = channel.geophone ? captureDeflection(frame.data.get(channel.channel) ?? []) : null;
+            if (values) result.set(channel.channel, values);
+        }
+        return result;
+    });
+    /** The deflection traces the plot draws instead of velocity, by channel. */
+    const deflectionTraces = $derived.by(() => {
+        const result = new Map<number, PlotSeries["data"]>();
+        if (!frame || !deflectionChosen) return result;
+        for (const [channel, values] of deflections) result.set(channel, deflectionTrace(frame.data.get(channel) ?? [], values));
+        return result;
+    });
     /** Time axis of the plot: the capture while there is one, else the live window. */
     const axis = $derived<PlotAxis>(
-        scope?.frame ? { kind: "capture", ...scope.frame } : { kind: "live", windowSec: scope?.windowSec ?? 1 }
+        frame ? { kind: "capture", ...frame } : { kind: "live", windowSec: scope?.windowSec ?? 1 }
     );
-    /** The traces: each channel's part of the capture, else its live snapshot. */
-    const series = $derived<PlotSeries[]>(
-        shown.map(({ view, ...channel }) => ({
+    /** Each channel's values as acquired: its part of the capture, else its live snapshot. */
+    const acquired = $derived(
+        onScreen.map(({ view, ...channel }) => ({
             ...channel,
-            data: scope?.frame ? (scope.frame.data.get(channel.channel) ?? []) : view.liveData,
+            data: frame ? (frame.data.get(channel.channel) ?? []) : view.liveData,
             yRange: view.yRange
         }))
     );
+    /** The traces: as acquired, or a geophone's deflection (in µm, autoscaled) when chosen. */
+    const series = $derived<PlotSeries[]>(
+        acquired.map((trace) => {
+            const deflected = deflectionTraces.get(trace.channel);
+            return deflected ? { ...trace, unit: DEFLECTION_UNIT, data: deflected, yRange: null } : trace;
+        })
+    );
+    /** One row per channel: chosen, or forced because the traces differ in unit. */
+    const mixedUnits = $derived(series.some((trace) => trace.unit !== series[0].unit));
+    const stacked = $derived(stackedChosen || mixedUnits);
     /**
-     * Tile of each trace: the peak of the capture in a trigger mode, the minimum and
-     * maximum of the window in free run.
+     * Tile of each channel, from its values as acquired: the peak of the capture in a
+     * trigger mode or of a stored capture, the minimum and maximum of the window in
+     * free run. A geophone with a complete capture also gets its peak deflection.
      */
     const tiles = $derived(
-        series.map((trace) => {
+        acquired.map((trace) => {
             const newest = trace.data[trace.data.length - 1]?.timestamp ?? 0;
+            const peaks = triggerMode || viewing;
             const stats =
                 axis.kind === "capture"
                     ? valueStats(trace.data, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
                     : valueStats(trace.data, newest - axis.windowSec * 1000, newest);
-            const text = !stats || (triggerMode && axis.kind === "live")
+            const text = !stats || (peaks && axis.kind === "live")
                 ? "—"
-                : triggerMode
+                : peaks
                     ? stats.peak.toFixed(3)
                     : `${stats.min.toFixed(3)} / ${stats.max.toFixed(3)}`;
-            return { ...trace, text };
+            const deflected = deflections.get(trace.channel);
+            const peak = deflected ? peakOf(deflected) : null;
+            const deflection = peak === null ? null : peak >= 100 ? peak.toFixed(0) : peak >= 1 ? peak.toPrecision(3) : peak.toFixed(3);
+            return { ...trace, text, peaks, deflection };
         })
     );
     /**
@@ -161,19 +227,58 @@
      */
     const yTargets = $derived<{ channel: PlotChannel; views: ChannelView[] }[]>(
         stacked
-            ? shown.map(({ view, ...channel }) => ({ channel, views: [view] }))
-            : shown.length > 0
-                ? [{ channel: shown[0], views: shown.map((entry) => entry.view) }]
+            ? onScreen.map(({ view, ...channel }) => ({ channel, views: [view] }))
+            : onScreen.length > 0
+                ? [{ channel: onScreen[0], views: onScreen.map((entry) => entry.view) }]
                 : []
     );
 
+    /** What decides which config is plotted: the `asset_number` and `key` of the URL. */
+    const route = $derived(`${$page.params.asset_number}|${$page.url.searchParams.get("key") ?? ""}`);
+
     /**
      * Reads `asset_number` and `key` from the URL and loads the config. Runs again when
-     * the page store changes.
+     * one of the two changes, not when the page writes its settings into the query.
      */
     $effect(() => {
-        assetNumber = parseAssetNumberParam($page.params.asset_number) ?? Number.NaN;
-        untrack(() => loadLabJackConfig());
+        route;
+        untrack(() => {
+            assetNumber = parseAssetNumberParam($page.params.asset_number) ?? Number.NaN;
+            loadLabJackConfig();
+        });
+    });
+
+    /**
+     * Mirrors the screen's settings into the URL query (see `url-state.ts`), so the
+     * address opens the same screen. The entry in the browser history is replaced, once
+     * the settings have rested for {@link URL_WRITE_DELAY_MS}; nothing is added to it.
+     */
+    $effect(() => {
+        if (!scope || !feed || loading) return;
+        const state: PlotUrlState = {
+            channels: shown.map((channel) => channel.channel),
+            mode: scope.mode,
+            windowSec: scope.windowSec,
+            source: scope.source,
+            edge: scope.trigger.type,
+            level: scope.trigger.level,
+            position: scope.trigger.preTriggerPercent,
+            stacked: stackedChosen,
+            quantity: scope.quantity
+        };
+        const timer = setTimeout(() => {
+            const url = new URL(window.location.href);
+            const search = encodePlotState(state, url.searchParams).toString();
+            if (search === url.searchParams.toString()) return;
+            url.search = search;
+            try {
+                replaceState(url, $page.state);
+            } catch (err) {
+                // The router is not ready; the next change writes the URL.
+                console.debug("Could not update the URL:", err);
+            }
+        }, URL_WRITE_DELAY_MS);
+        return () => clearTimeout(timer);
     });
 
     /**
@@ -250,6 +355,10 @@
      * selection, which is kept where the config still enables its channels (see
      * `pickInitialPlotChannels`). Sets `error` if subscribing throws.
      *
+     * A feed with default settings (no `keep`) takes whatever valid settings the URL
+     * query holds: shown channels, mode, window, trigger, layout and quantity (see
+     * `decodePlotState`).
+     *
      * @param service - The shared connection.
      * @param config - Config to plot.
      * @param keep - Feed whose channel views and scope (mode, window, trigger and
@@ -257,15 +366,31 @@
      */
     function startFeed(service: NatsService, config: LabJackConfig, keep?: LiveFeed) {
         feed?.close();
-        selectedPlotChannels = pickInitialPlotChannels(
-            config.sensor_settings.channels_enabled,
-            selectedPlotChannels,
-            maxPlotChannels
-        );
+        const settings = config.sensor_settings;
+        const saved = keep
+            ? {}
+            : decodePlotState(new URLSearchParams(window.location.search), {
+                  enabled: settings.channels_enabled,
+                  maxChannels: maxPlotChannels,
+                  scanRateHz: settings.scan_rate_hz
+              });
+        selectedPlotChannels = saved.channels
+            ? new Set(saved.channels)
+            : pickInitialPlotChannels(settings.channels_enabled, selectedPlotChannels, maxPlotChannels);
         const next = new LiveFeed(service, config, keep);
+        const restored = next.scope;
+        if (saved.windowSec !== undefined) restored.setWindow(saved.windowSec);
+        if (saved.edge !== undefined) restored.setEdge(saved.edge);
+        if (saved.level !== undefined) restored.setLevel(saved.level);
+        if (saved.position !== undefined) restored.setPosition(saved.position);
+        if (saved.source !== undefined) restored.setSource(saved.source);
+        if (saved.quantity !== undefined) restored.quantity = saved.quantity;
+        if (saved.stacked !== undefined) stackedChosen = saved.stacked;
         feed = next;
         try {
             next.select(selectedPlotChannels);
+            // After the channels, so the trigger is armed on the restored source.
+            if (saved.mode !== undefined) restored.setMode(saved.mode);
         } catch (err) {
             console.error("Error starting data subscription:", err);
             error = "Failed to start data subscription";
@@ -311,21 +436,21 @@
     /**
      * Opens the download dialog with the shown channels (all enabled channels if none
      * is shown) ticked, and the range the plot shows: the capture on screen, else the
-     * time window ending at the newest sample.
+     * time window ending at the newest sample. "Last capture" is the newest finished
+     * capture (see `Scope.captureInterval`), else one still being collected.
      */
     function openExportModal() {
         if (!labjackConfig || !scope) return;
-        const frame = scope.frame;
-        const newest = Math.max(...shown.map((channel) => channel.view.liveData.at(-1)?.timestamp ?? 0)) || Date.now();
+        const newest = Math.max(0, ...shown.map((channel) => channel.view.liveData.at(-1)?.timestamp ?? 0)) || Date.now();
         const last = scope.lastCapture;
         exportDialog = {
             config: labjackConfig,
-            channels: (shown.length > 0 ? shown : channels).map((channel) => channel.channel),
+            channels: (onScreen.length > 0 ? onScreen : channels).map((channel) => channel.channel),
             ranges: {
                 screen: frame
                     ? { start: frame.startTime, end: frame.endTime }
                     : { start: newest - scope.windowSec * 1000, end: newest },
-                capture: last && { start: last.startTime, end: last.endTime }
+                capture: scope.captureInterval(0) ?? (last && { start: last.startTime, end: last.endTime })
             },
             job: new ExportJob()
         };
@@ -378,21 +503,36 @@
     }
 
     /**
-     * Keyboard shortcuts of the page: R, N and S choose the mode, A arms, and the
-     * digits 1 to 9 tick or untick the channel at that place in the rail. Ignored
-     * while typing in a field, with a modifier key, and while the dialog is open.
+     * Keyboard shortcuts of the page: R, N and S choose the mode, A arms, C shows or
+     * hides the cursors, and the digits 1 to 9 tick or untick the channel at that
+     * place in the rail. Ignored while typing in a field, with a modifier key, and
+     * while the dialog is open. Escape closes the Y scale popover, from a field too.
      *
      * @param event - `keydown` on the window.
      */
     function onKey(event: KeyboardEvent) {
         if (!scope || exportDialog || event.ctrlKey || event.metaKey || event.altKey) return;
+        if (event.key === "Escape" && yScale?.open) {
+            yScale.open = false;
+            return;
+        }
         if (event.target instanceof Element && event.target.closest("input:not([type=checkbox]), select, textarea, [contenteditable]")) return;
         const key = event.key.toLowerCase();
         const mode = MODES.find((entry) => entry.key === key)?.mode;
         const channel = /^[1-9]$/.test(key) ? channels[Number(key) - 1] : undefined;
         if (mode) act(() => scope.setMode(mode));
         else if (key === "a" && scope.mode === "trigger_single") act(() => scope.arm());
+        else if (key === "c") showCursors = !showCursors;
         else if (channel) togglePlotChannel(channel.channel, !selectedPlotChannels.has(channel.channel));
+    }
+
+    /**
+     * Closes the Y scale popover on a press anywhere outside it.
+     *
+     * @param event - `pointerdown` on the window.
+     */
+    function onPress(event: PointerEvent) {
+        if (yScale?.open && event.target instanceof Node && !yScale.contains(event.target)) yScale.open = false;
     }
 
     // Decoding and redraws run on animation frames. Browsers pause animation frames in
@@ -429,7 +569,9 @@
 @component
 Live plot page for one LabJack, with a dialog to download archived data as CSV.
 
-URL: `/labjacks/plots/[asset_number]?key=<kv key>`
+URL: `/labjacks/plots/[asset_number]?key=<kv key>`, plus the screen's settings (`ch`,
+`mode`, `win`, `src`, `edge`, `level`, `pos`, `layout`, `q`; see `$lib/plot/url-state`),
+which the page keeps up to date and restores on load.
 - `asset_number`: the config's `asset_number`. If it is not a non-negative integer,
   `+page.ts` answers 404 and SvelteKit shows the shared error page.
 - `key` (optional): KV key of the config in bucket `avenabox`, such as
@@ -460,9 +602,18 @@ Acquisition (`Scope` in `$lib/plot/scope.svelte`): mode (Run, Normal, Single), t
 window and trigger (source channel, edge, level, position) are one setting for the
 screen. The trigger fires on the source only and the capture window is cut out of
 every shown channel, so all traces share a time axis with 0 at the trigger. The level
-and position are also lines on the plot whose tags can be dragged.
+and position are also lines on the plot whose tags can be dragged. The last 20
+captures stay in memory as chips under the plot; clicking one shows it while the
+acquisition carries on, and Live returns.
 
-Keyboard: R, N, S choose the mode, A arms in Single, 1 to 9 tick or untick a channel.
+Geophones (`$lib/plot/quantity`, `$lib/derive`): a geophone channel's velocity is
+response-corrected as it arrives. While one is shown, a Velocity / Deflection switch
+chooses what its trace is; deflection is integrated from a complete capture, so it
+needs Normal or Single and a window of 1 s or more. Its tile shows peak velocity and,
+for a complete capture, peak deflection.
+
+Keyboard: R, N, S choose the mode, A arms in Single, C toggles the cursors, 1 to 9
+tick or untick a channel, Escape closes the Y scale popover.
 
 Camera: when the server sets `PUBLIC_CAMERA=1`, the header's camera button shows
 `CameraView` (loaded on demand) beside the plot, above it on narrow screens; it
@@ -476,7 +627,7 @@ opens with the range the plot shows and the shown channels.
     <title>{labjackConfig?.labjack_name ?? `LabJack ${assetNumber}`} · Plots</title>
 </svelte:head>
 
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydown={onKey} onpointerdown={onPress} />
 
 <div class="min-h-screen bg-base-300 text-base-content">
     <header class="flex flex-wrap items-center justify-between gap-3 border-b border-line py-2.5 pl-2 pr-4">
@@ -584,6 +735,25 @@ opens with the range the plot shows and the shown channels.
                             >{seconds} s</button>
                         {/each}
                     </div>
+                    {#if onScreen.some((channel) => channel.geophone)}
+                        <div role="group" aria-label="Quantity" class="seg">
+                            <button
+                                type="button"
+                                data-quantity="velocity"
+                                aria-pressed={!deflectionChosen}
+                                onclick={() => (scope.quantity = "velocity")}
+                            >Velocity</button>
+                            <button
+                                type="button"
+                                data-quantity="deflection"
+                                aria-pressed={deflectionChosen}
+                                disabled={!canDeflect}
+                                title={canDeflect ? undefined : "Normal or Single, 1 s or longer"}
+                                class="disabled:opacity-40"
+                                onclick={() => (scope.quantity = "deflection")}
+                            >Deflection</button>
+                        </div>
+                    {/if}
                     {#if triggerMode}
                         <div class="flex flex-wrap items-center gap-2">
                             <select
@@ -639,9 +809,11 @@ opens with the range the plot shows and the shown channels.
                                 <span class="text-[13px] text-muted">%</span>
                             </label>
                         </div>
+                    {/if}
+                    {#if triggerMode || viewing}
                         <div class="flex-1"></div>
                         <span id="scope-status" class="num text-[13px] text-soft" role="status">
-                            {scopeStatusText(scope.status, scope.frame?.triggerTime)}
+                            {scopeStatusText(scope.status, scope.frame?.triggerTime, scope.viewed?.triggerTime)}
                         </span>
                         {#if scope.mode === "trigger_single"}
                             <button
@@ -663,9 +835,14 @@ opens with the range the plot shows and the shown channels.
                                 {series}
                                 {axis}
                                 {stacked}
-                                trigger={triggerMode && scope.source !== null
-                                    ? { channel: scope.source, level: scope.trigger.level, position: scope.trigger.preTriggerPercent }
+                                trigger={triggerMode && !viewing && scope.source !== null
+                                    ? {
+                                          channel: scope.source,
+                                          level: deflectionTraces.has(scope.source) ? null : scope.trigger.level,
+                                          position: scope.trigger.preTriggerPercent
+                                      }
                                     : null}
+                                cursors={showCursors}
                                 resetKey="{scope.windowSec}|{scope.showFiltered}"
                                 onlevel={(level) => scope.setLevel(level)}
                                 onposition={(percent) => scope.setPosition(percent)}
@@ -681,6 +858,28 @@ opens with the range the plot shows and the shown channels.
                     {/if}
                 </div>
 
+                {#if scope.history.length > 0}
+                    <div role="group" aria-label="Captures" class="num -mt-1 flex gap-1.5 overflow-x-auto text-[13px]">
+                        <button
+                            type="button"
+                            data-capture="live"
+                            aria-pressed={!viewing}
+                            class="h-9 shrink-0 rounded-lg border border-edge px-3 font-sans text-muted aria-pressed:bg-secondary aria-pressed:text-base-content"
+                            onclick={() => scope.viewLive()}
+                        >Live</button>
+                        {#each scope.history as record, index (record.id)}
+                            <button
+                                type="button"
+                                data-capture={index}
+                                aria-pressed={scope.viewed?.id === record.id}
+                                disabled={!record.slices}
+                                class="h-9 shrink-0 rounded-lg border border-edge px-3 text-muted disabled:opacity-40 aria-pressed:bg-secondary aria-pressed:text-base-content"
+                                onclick={() => scope.view(index)}
+                            >{formatClock(record.triggerTime)}</button>
+                        {/each}
+                    </div>
+                {/if}
+
                 {#if series.length > 0}
                     <div class="flex flex-wrap items-center justify-between gap-3">
                         <div class="flex flex-wrap items-center gap-3">
@@ -690,7 +889,7 @@ opens with the range the plot shows and the shown channels.
                                     <button type="button" data-values="raw" aria-pressed={!scope.showFiltered} onclick={() => act(() => scope.setShowFiltered(false))}>Raw</button>
                                 </div>
                             {/if}
-                            <details id="y-scale" class="relative">
+                            <details id="y-scale" class="relative" bind:this={yScale}>
                                 <summary class="btn-line cursor-pointer list-none">Y scale</summary>
                                 <div class="panel absolute bottom-full left-0 z-20 mb-2 flex w-max max-w-[calc(100vw-2.5rem)] flex-col gap-2 p-3">
                                     {#each yTargets as target (target.channel.channel)}
@@ -728,6 +927,17 @@ opens with the range the plot shows and the shown channels.
                                     {/each}
                                 </div>
                             </details>
+                            <button
+                                id="cursors-toggle"
+                                type="button"
+                                class="btn-icon border border-edge {showCursors ? 'bg-secondary text-base-content' : ''}"
+                                aria-label="Cursors"
+                                aria-pressed={showCursors}
+                                aria-keyshortcuts="c"
+                                onclick={() => (showCursors = !showCursors)}
+                            >
+                                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2v14M13 2v14M7.5 9h3"/></svg>
+                            </button>
                         </div>
                         <div role="group" aria-label="Layout" class="seg">
                             <button type="button" data-layout="overlay" aria-pressed={!stacked} disabled={mixedUnits} class="disabled:opacity-40" onclick={() => (stackedChosen = false)}>Overlay</button>
@@ -740,9 +950,12 @@ opens with the range the plot shows and the shown channels.
                             <div class="panel flex flex-col gap-1.5 px-4 py-3.5" data-tile={tile.channel}>
                                 <span class="flex items-center gap-2 text-[13px] text-muted">
                                     <span class="h-2 w-2 rounded-full" style:background="var({tile.colorVar})"></span>
-                                    {tile.name} {triggerMode ? "peak" : "min / max"}
+                                    {tile.name} {tile.peaks ? "peak" : "min / max"}
                                 </span>
                                 <span class="num text-[22px]">{tile.text}<span class="text-[13px] text-muted"> {tile.unit}</span></span>
+                                {#if tile.deflection !== null}
+                                    <span class="num text-soft" data-deflection={tile.channel}>{tile.deflection}<span class="text-[13px] text-muted"> {DEFLECTION_UNIT}</span></span>
+                                {/if}
                             </div>
                         {/each}
                     </div>

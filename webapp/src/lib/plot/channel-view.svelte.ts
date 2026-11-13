@@ -15,6 +15,7 @@ import type { CalibrationSpec } from '../calibration';
 import { hasActiveFilters, type ChannelFilterSettings } from '../filter-settings';
 import { planFilters } from '../filters';
 import { LiveChannelFilter } from './live-filter';
+import { LiveResponseCorrection, geophoneResponse } from './quantity';
 import { createLiveChannel, type DataPoint, type LiveChannel } from './stream';
 
 /** One channel of the plot page. */
@@ -39,6 +40,11 @@ export class ChannelView {
      * Not reactive; see `live-filter.ts`.
      */
     filter: LiveChannelFilter | null = null;
+    /**
+     * The response correction of a geophone channel, or `null` for any other channel.
+     * Not reactive; see `quantity.ts`.
+     */
+    correction: LiveResponseCorrection | null = null;
 
     /**
      * @param channel - LabJack channel number.
@@ -54,6 +60,7 @@ export class ChannelView {
     resetStream() {
         this.live = createLiveChannel();
         this.filter?.reset();
+        this.correction?.reset();
         this.liveData = [];
         this.latest = null;
         this.streamStatus = null;
@@ -71,6 +78,18 @@ export class ChannelView {
         this.filter = null;
         if (!settings || !hasActiveFilters(settings) || !planFilters(settings, scanRateHz).active) return;
         this.filter = new LiveChannelFilter(settings, calibration);
+    }
+
+    /**
+     * Sets up the response correction when the channel is a geophone (see
+     * `geophoneResponse`).
+     *
+     * @param format - The channel's sensor type, its `data_formats` entry.
+     * @param calibration - The channel's calibration, with the unit resolved.
+     */
+    configureCorrection(format: string, calibration: CalibrationSpec) {
+        const response = geophoneResponse({ format, calibration });
+        this.correction = response && new LiveResponseCorrection(response.f0, response.damping);
     }
 
     /**

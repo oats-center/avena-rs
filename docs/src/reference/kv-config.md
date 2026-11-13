@@ -32,6 +32,7 @@ the box is set up.
     "data_formats": ["pressure", "pressure", "pressure", "pressure"],
     "measurement_units": ["kPa", "kPa", "kPa", "kPa"],
     "labjack_on_off": true,
+    "channel_names": { "8": "EPC1", "9": "EPC2" },
     "calibrations": {
       "8": { "type": "linear", "a": 70.25, "b": -9.1068, "unit": "kPa" }
     },
@@ -71,9 +72,10 @@ is present. Older documents with none of them publish on
 | `scans_per_read` | integer | Scans the streamer collects per read, and therefore samples per published message on each channel. Older documents call this `scan_rate`, which is still accepted. |
 | `scan_rate_hz` | number | Scans per second, per channel. Older documents call this `sampling_rate`, which is still accepted. |
 | `channels_enabled` | integer list | LabJack analog inputs to stream, by number (`AIN<n>`). Each becomes one subject and one archive folder. |
-| `gains` | integer | Shown and edited by the webapp. The streamer does not use it: every input is read single-ended on the ±10 V range. |
-| `data_formats` | string list | What each enabled channel measures, in the same order as `channels_enabled`. Labels only. |
-| `measurement_units` | string list | Unit of each enabled channel after calibration. Labels only. |
+| `gains` | integer | Input gain for every enabled channel: 1, 10, 100 or 1000. The streamer sets the matching input range; see [Gain and scan rate](#gain-and-scan-rate). Any other value is read as 1. |
+| `data_formats` | string list | Sensor type of each enabled channel, in the same order as `channels_enabled`: `voltage`, `geophone`, `strain`, `pressure`, `moisture` or `custom`. It decides which parameters the webapp's setup screen offers; values are converted by `calibrations` only. The streamer does not use it. Older documents may hold other labels, which the webapp treats like `custom`. |
+| `measurement_units` | string list | Unit of each enabled channel after calibration, same order. A copy of the calibration's `unit` for older readers; the calibration's `unit` wins. |
+| `channel_names` | object | Display name per channel, keyed by channel number as a string, for example `{ "8": "EPC1" }`. Optional; a channel without one is shown as `AIN<n>`. Used by the webapp only. |
 | `labjack_on_off` | boolean | `false` stops streaming until it is set back to `true`. |
 | `calibrations` | object | Conversion from volts to engineering units, keyed by channel number as a string. Optional. |
 | `filters` | object | Noise filters for reading the data, keyed by channel number as a string. Optional; see [Filters](#filters). |
@@ -82,6 +84,28 @@ is present. Older documents with none of them publish on
 100 scans per read at 100 Hz is one message per channel per second. Aim for
 about ten messages per channel per second or fewer; more messages mean more
 overhead without more data.
+
+## Gain and scan rate
+
+The streamer reads every input single-ended and maps `gains` to the T7's input
+range (`ain_range_volts` in `rust-ljm/src/main.rs`). A smaller range resolves
+smaller signals, and the T7 then needs longer to settle between channels, so the
+fastest scan rate drops with the gain and the number of enabled channels. The
+values are scans per second per channel at the default resolution index (T7
+datasheet, table A.1.7; `src/lib/rate-limit.ts` in the webapp):
+
+| `gains` | Input range | 1 channel | 2 channels | 4 channels | 8 channels |
+|---|---|---|---|---|---|
+| 1 | ±10 V | 100000 Hz | 50000 Hz | 25000 Hz | 12500 Hz |
+| 10 | ±1 V | 100000 Hz | 4100 Hz | 1400 Hz | 585 Hz |
+| 100 | ±0.1 V | 100000 Hz | 850 Hz | 315 Hz | 120 Hz |
+| 1000 | ±0.01 V | 100000 Hz | not supported | not supported | not supported |
+
+A channel count between two columns uses the next larger one (3 channels use the
+4-channel limit); above 8 channels the 8-channel limit is scaled by
+`8 / channels`. The webapp's setup screen refuses a `scan_rate_hz` above the
+limit. The streamer does not check it: the LabJack rejects or lowers a rate it
+cannot reach. Changing `gains` restarts the stream.
 
 ## Calibrations
 
@@ -94,8 +118,12 @@ in each Parquet file.
 | `type` | Fields | Converts `v` to |
 |---|---|---|
 | `identity` | none | `v` |
-| `linear` | `a`, `b` | `a * v + b` |
+| `linear` | `a`, `b`; optional `f0`, `damping` | `a * v + b` |
 | `polynomial` | `coeffs` (list) | `coeffs[0] + coeffs[1] * v + coeffs[2] * v^2 + ...` |
+
+A geophone's `linear` calibration can also carry `f0`, its natural frequency in
+Hz, and `damping`, its damping ratio. They are kept with the calibration for a
+later response correction and are not applied to the values.
 
 The streamer publishes and the archiver stores raw volts. Calibration is
 applied when the data is read: the webapp applies it for plots, and the

@@ -26,10 +26,23 @@ The credentials file is read when you press Connect, not when you pick it, so a
 file chosen while the page is still loading is not lost. Pressing Enter or
 clicking Connect again while a connection attempt is running does nothing.
 
-`connect()` in `src/lib/nats.svelte.ts` accepts a bare host name as well as a
-full URL. It builds the `ws://` and `wss://` variants and tries them in order,
-and resolves to `null` rather than throwing when none of them works, so the
-pages show an error message instead of crashing.
+`connectWithReason()` in `src/lib/nats.svelte.ts` accepts a bare host name as
+well as a full URL. It builds the `ws://` and `wss://` variants and tries them
+in order. It never throws: when none of them works it resolves to a failure
+with a reason and one short line, which the connect page shows under the
+button (`openSharedConnection()` in `src/lib/config-store.ts` passes it on;
+`sharedConnection()` and `connect()` give `null` instead).
+
+| Reason | When |
+|---|---|
+| `unreachable` | The WebSocket did not open or did not answer within the client's 20 s (`ConnectionError`, `TimeoutError`). |
+| `auth` | The server refused the credentials: authorization violation, or an expired or revoked user. |
+| `creds-file` | The file has no `BEGIN NATS USER JWT` and `BEGIN USER NKEY SEED` blocks (checked before connecting), or its seed does not decode. |
+| `mixed-content` | The page was loaded over HTTPS and the address is `ws://`; such an address is not tried. |
+| `other` | Anything else; the line is the server's or the client's own message. |
+
+A failed attempt is not kept, so pressing Connect again always makes a new
+attempt.
 
 ## The LabJack list
 
@@ -42,11 +55,32 @@ through `normalizeLabJackConfig()` in `src/lib/labjack-config.ts`, which fills
 in missing fields and accepts older field names.
 
 If you have not logged in, the page shows only a link to the connect page.
-A card shows the name, the scan rate, the channel count, the input range of
-the gain, and one line per sensor type with its channel names and unit.
-Recording or Stopped on a card is the configuration's `labjack_on_off`
-setting. It says whether the box has been told to stream, not whether the box
-is actually running. Clicking a card opens its live plots.
+A card (`DeviceCard`) shows the name, a live state, the scan rate, the channel
+count, the input range of the gain, and its channels. Clicking a card opens
+its live plots.
+
+The state comes from the device's live subjects, with core NATS subscriptions
+on the shared connection (`src/lib/device-live.ts`): Recording while messages
+arrive, No data when `labjack_on_off` is set and none arrived for 5 s (or 2.5
+message periods, for a device that publishes less often), Stopped when
+`labjack_on_off` is off and nothing arrives.
+
+How much a card receives depends on bandwidth. A sample is 8 bytes, so
+20 kS/s is about 160 kB/s, close to the whole ~0.2 MB/s link to a site. The
+cards of the page therefore share a budget of 20 kS/s (scan rate × channels,
+at most six channels per device, given out in card order):
+
+- A device inside the budget subscribes to its first six enabled channels and
+  draws each as a sparkline row: name, the last 5 s reduced to 60 min/max
+  pairs (120 points), and the latest calibrated value with its unit, updated
+  four times a second.
+- Any other device, and one that is switched off, lists its channels by sensor
+  type and only probes: every 2 s it subscribes to one channel for a single
+  message (`max: 1`). Six channels at 10 kHz would be 480 kB/s in full; the
+  probe costs one message every 2 s.
+
+Cards unsubscribe when you leave the page, open the setup screen or save a
+changed configuration.
 
 The settings button on a card, or the "Add device" tile, opens
 [`DeviceSetup`](components.md#devicesetup) in place of the list. It edits a copy
@@ -144,6 +178,37 @@ before the newest sample; every sample is still drawn once, in order. The
 filters add about 0.3 µs of work per sample. Filters that cannot run at the
 channel's rate are left out.
 
+### Geophones: velocity and deflection
+
+A channel whose sensor type is Geophone (a linear calibration in mm/s) has its
+response corrected as the samples arrive. A geophone measures velocity only
+above its natural frequency `f0`; below it the output falls off. The
+correction is one biquad that turns the geophone's response into that of a
+geophone with a natural frequency of 8 Hz and damping 0.7, so velocity is flat
+down to 8 Hz. `f0` and the damping come from the calibration (10 Hz and 0.7
+when it stores none). A geophone whose `f0` is already below 8 Hz is not
+corrected below its own `f0`. The filter runs forwards only, after the noise
+filters and on both the filtered and the raw value, so the trace keeps the
+phase of real ground motion and the Filtered / Raw switch still works. It
+starts over after a gap of more than four samples or a restarted timeline.
+What is drawn is what the trigger evaluates.
+
+The maths is in `src/lib/derive.ts`, a port of the Python script that cleaned
+the first recordings, checked against the same `scipy` numbers; the live path
+is in `src/lib/plot/quantity.ts`.
+
+While a geophone is shown, the toolbar has a Velocity / Deflection switch.
+Deflection is the integral of velocity over one capture: a running trapezoid
+sum, less the straight line fitted through the first and last 0.4 s of it,
+because any small offset in the velocity integrates to a ramp and the ground
+is taken to be at rest at both ends of the window. It is in µm. So it exists
+only for a finished capture, in Normal or Single, with a window of 1 s or
+more and no gap in it; the button is disabled in Run and at 0.1 s. Until a
+capture is complete, and for a capture with a gap, the geophone's trace stays
+velocity. Other channels are not affected; when their units then differ from
+µm, the plot is stacked. The trigger still runs on velocity, so the level line
+is not drawn on a row that shows deflection.
+
 ### Status and connection
 
 The header shows the NATS connection's own status as one word: Connecting,
@@ -169,7 +234,9 @@ On a narrow screen the rail sits above the plot and the toolbar wraps.
 Under the plot, Overlay draws all shown channels on one value axis and Stacked
 gives each its own row under a shared time axis; channels with different units
 are always stacked. "Y scale" opens the Y limits: Auto fits the axis to the
-data, and unticking it starts Min and Max from the range on screen. In overlay
+data, and unticking it starts Min and Max from the range on screen. Escape or
+a press outside closes it. The button beside it, or the C key, shows two time
+cursors (see [Components](components.md)). In overlay
 one pair of limits applies to all channels, stacked has one per channel. An
 invalid limit (Min not below Max, or not a number) is put back.
 
@@ -185,7 +252,8 @@ Mode, time window and trigger are one setting for the screen, held by `Scope`.
   channel, so all traces share a time axis with 0 at the trigger. Normal looks
   for the next crossing once the window has passed; Single keeps its capture
   until you press Arm. Each tile shows the peak (largest absolute value) of
-  the capture.
+  the capture, and for a geophone with a finished capture its peak deflection
+  as well.
 
 The time window is 0.1 s, 1 s, 5 s or 30 s. It is the width of the live plot
 and of a capture; the trigger position says what share of it lies before the
@@ -213,9 +281,38 @@ The toolbar shows one status in the trigger modes: Waiting, Collecting,
 Triggered with the trigger time (Normal) or Held with it (Single). The level
 and position are also lines on the plot, and their tags can be dragged.
 
-Keyboard: R, N and S choose Run, Normal and Single, A arms in Single, and the
-digits 1 to 9 tick or untick the channel at that place in the rail. Keys are
-ignored while typing in a field. Drawing is done by `ScopePlot` (see
+### Capture history
+
+`Scope` keeps the last 20 finished captures in memory (`scope.history`,
+newest first): the trigger time, the window, each shown channel's peak and a
+compact copy of its samples (two 64-bit numbers per sample). A strip of chips
+under the plot lists them by trigger time. Clicking one puts that capture on
+screen and the status reads Viewing with its time; the acquisition carries on
+underneath and keeps adding captures, and the Live chip returns to it. A
+stored capture shows the values as they were drawn when it was taken.
+
+A capture with more than 131,072 samples in one channel (2 MB; 13 s at
+10 kHz) keeps its summary only, and its chip cannot be clicked. The whole
+history holds at most 64 MB of samples; beyond that, and beyond 20 captures,
+the oldest are dropped. The history is lost when the page is left.
+`scope.captureInterval(index)` gives a stored capture's start and end time;
+the Download dialog's "Last capture" uses it.
+
+### Link to a screen
+
+The page writes its settings into the query of the address, replacing the
+current history entry a quarter of a second after the last change: `ch`
+(shown channels), `mode` (`run`, `normal`, `single`), `win` (seconds), `src`,
+`edge`, `level` and `pos` (the trigger), `layout` (`overlay`, `stacked`) and
+`q` (`velocity`, `deflection`). Opening such an address restores them once the
+configuration is known. A value that is malformed or not possible with the
+configuration (a channel that is not enabled, a window the scan rate does not
+support) is ignored by itself; the rest still applies. The code is in
+`src/lib/plot/url-state.ts`.
+
+Keyboard: R, N and S choose Run, Normal and Single, A arms in Single, C shows
+or hides the cursors, and the digits 1 to 9 tick or untick the channel at
+that place in the rail. Keys are ignored while typing in a field. Drawing is done by `ScopePlot` (see
 [Components](components.md)).
 
 ## Exports

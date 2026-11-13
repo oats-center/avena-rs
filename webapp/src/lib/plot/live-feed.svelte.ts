@@ -5,8 +5,8 @@
  *
  * Each message is a FlatBuffer `Scan`. Receiving only queues it; {@link LiveFeed.pump},
  * called by the page on every animation frame, decodes queued messages in arrival
- * order within a time budget, applies the channel's calibration and noise filters,
- * appends to a rolling buffer sorted by sample time, runs the shared trigger logic
+ * order within a time budget, applies the channel's calibration, noise filters and,
+ * for a geophone, response correction, appends to a rolling buffer sorted by sample time, runs the shared trigger logic
  * (`Scope`) and, at most about 30 times a second, copies the buffers or the capture
  * into the reactive state the plot draws.
  *
@@ -15,7 +15,7 @@
 import type { QueuedIterator, Status, Subscription } from '@nats-io/nats-core';
 import { normalizeCalibration, type CalibrationSpec } from '../calibration';
 import { FlatBufferParser } from '../flatbuffer-parser';
-import type { LabJackConfig } from '../labjack-config';
+import { channelsOf, type LabJackConfig } from '../labjack-config';
 import type { NatsService } from '../nats.svelte';
 import { liveLabJackChannelSubject } from '../subjects';
 import { defaultWindowSec, requiredBufferPoints, snapshotKeepMs } from './channel';
@@ -82,7 +82,8 @@ export class LiveFeed {
      * {@link LiveFeed.select}.
      *
      * Every enabled channel gets a `ChannelView`: the one of `previous` when there is
-     * one, else a new one with auto Y and the config's noise filters. With `previous`
+     * one, else a new one with auto Y, the config's noise filters and, for a geophone,
+     * its response correction. With `previous`
      * the feed also takes over its `Scope`, so a reconnect keeps the mode, time
      * window, trigger and display settings; otherwise the screen starts in free run
      * with the window from `defaultWindowSec`.
@@ -99,6 +100,7 @@ export class LiveFeed {
     ) {
         const settings = config.sensor_settings;
         this.views = new Map();
+        const rows = new Map(channelsOf(settings).map((row) => [row.channel, row]));
         for (const channel of settings.channels_enabled) {
             const calibration = normalizeCalibration(settings.calibrations?.[String(channel)]);
             this.calibrations.set(channel, calibration);
@@ -106,6 +108,8 @@ export class LiveFeed {
             if (!view) {
                 view = new ChannelView(channel);
                 view.configureFilter(settings.filters?.[String(channel)], calibration, settings.scan_rate_hz);
+                const row = rows.get(channel);
+                if (row) view.configureCorrection(row.format, row.calibration);
             }
             this.views.set(channel, view);
         }
@@ -294,7 +298,8 @@ export class LiveFeed {
                 this.maxPoints,
                 (chunkStartIndex, reset, chunk) => this.scope.onChunk(channel, chunkStartIndex, reset, chunk),
                 DECODE_BATCH_MESSAGES,
-                view.filter
+                view.filter,
+                view.correction
             );
             this.dirty = true;
             if (this.queue.size(channel) > 0) backlog = true;

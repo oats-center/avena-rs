@@ -1,18 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import type { DataPoint } from './stream';
 import {
-    autoYRange,
     computeValueRange,
     downsampleMinMax,
     fitTimeTicks,
+    fitYRange,
     formatAxisValue,
     formatClock,
+    formatCursorSpan,
     formatTimeTick,
     latestFinitePoint,
     nearestPoint,
     selectTimeWindow,
     splitAtGaps,
+    stableYRange,
     timeAxisTicks,
+    valueAxisTicks,
     valueStats
 } from './render';
 
@@ -94,14 +97,51 @@ describe('time axis ticks', () => {
 });
 
 describe('value axis and readouts', () => {
-    it('picks a round Y range that covers the data', () => {
-        expect(autoYRange({ min: -4.8, max: 4.9 }, 4)).toEqual({ low: -10, high: 10, step: 5 });
-        expect(autoYRange({ min: 2, max: 2 }, 4)).toEqual({ low: 1.96, high: 2.04, step: 0.02 });
+    it('fits the Y range to the data with 10 % to spare on each side', () => {
+        const small = fitYRange({ min: -0.01, max: 0.01 });
+        expect(small.low).toBeCloseTo(-0.012, 12);
+        expect(small.high).toBeCloseTo(0.012, 12);
+        const offset = fitYRange({ min: 2, max: 7 });
+        expect(offset.low).toBeCloseTo(1.5, 12);
+        expect(offset.high).toBeCloseTo(7.5, 12);
+    });
+    it('gives a flat signal a small range around its value', () => {
+        const zero = fitYRange({ min: 0, max: 0 });
+        expect(zero.high - zero.low).toBeCloseTo(1.2e-5, 12);
+        const flat = fitYRange({ min: 250, max: 250 });
+        expect(flat.low).toBeLessThan(250);
+        expect(flat.high - flat.low).toBeCloseTo(0.03, 9);
+    });
+    it('widens the drawn range at once and narrows it only for a clearly smaller signal', () => {
+        const drawn = { low: -1.2, high: 1.2 };
+        expect(stableYRange(null, drawn)).toBe(drawn);
+        // A little smaller, or a little different every frame: nothing moves.
+        expect(stableYRange(drawn, { low: -1.1, high: 1.15 })).toBe(drawn);
+        expect(stableYRange(drawn, { low: -0.9, high: 0.9 })).toBe(drawn);
+        // Larger on one side: that side moves, now.
+        expect(stableYRange(drawn, { low: -1.1, high: 3 })).toEqual({ low: -1.2, high: 3 });
+        // Under 70 % of what is drawn: fit again.
+        const quiet = { low: -0.012, high: 0.012 };
+        expect(stableYRange(drawn, quiet)).toBe(quiet);
+        expect(stableYRange(drawn, { low: 0.5, high: 1.1 })).toEqual({ low: 0.5, high: 1.1 });
+    });
+    it('puts value ticks on round steps inside the range', () => {
+        expect(valueAxisTicks(-0.012, 0.012, 5)).toEqual({ step: 0.01, values: [-0.01, 0, 0.01] });
+        expect(valueAxisTicks(1.5, 7.5, 5)).toEqual({ step: 2, values: [2, 4, 6] });
+        expect(valueAxisTicks(-1, 1, 5)).toEqual({ step: 0.5, values: [-1, -0.5, 0, 0.5, 1] });
+        expect(valueAxisTicks(-1, 1, 3).values).toEqual([-1, 0, 1]);
     });
     it('labels ticks with the decimals their step needs', () => {
         expect(formatAxisValue(-5, 5)).toBe('−5');
         expect(formatAxisValue(0.98, 0.01)).toBe('0.98');
         expect(formatAxisValue(-0.0001, 0.5)).toBe('0.00');
+    });
+    it('formats the time between two cursors with its frequency', () => {
+        expect(formatCursorSpan(0.0124)).toBe('Δt 12.4 ms · 80.6 Hz');
+        expect(formatCursorSpan(-0.25)).toBe('Δt 250 ms · 4 Hz');
+        expect(formatCursorSpan(2.5)).toBe('Δt 2.500 s · 0.4 Hz');
+        expect(formatCursorSpan(0.0004)).toBe('Δt 0.4 ms · 2500 Hz');
+        expect(formatCursorSpan(0)).toBe('Δt 0.0 ms');
     });
     it('formats a clock time to the millisecond', () => {
         expect(formatClock(new Date(2026, 0, 2, 3, 4, 5, 67).getTime())).toBe('03:04:05.067');
@@ -145,17 +185,31 @@ describe('fitTimeTicks', () => {
         expect(narrow.values).toContain(0);
     });
 
-    it('never lets labels overlap', () => {
-        for (const width of [60, 120, 180, 240, 300]) {
-            for (const [start, end] of [[-0.5, 0], [-1, 0], [-0.05, 0], [-0.3, 0.5], [-10, 0]]) {
+    it('never lets labels overlap, the end labels with their unit included', () => {
+        for (const width of [200, 240, 300, 340, 420, 700, 1100]) {
+            for (const [start, end] of [[-0.1, 0], [-0.5, 0], [-1, 0], [-5, 0], [-30, 0], [-0.04, 0.06], [-2, 3], [-12, 18]]) {
                 const axis = fitTimeTicks(start, end, width, measure);
-                const base = timeAxisTicks(start, end, Math.max(2, Math.floor(width / 70) + 1));
-                if (axis.values.length === base.values.length) continue;
-                const spacing = (width * axis.step) / (end - start);
-                const widest = Math.max(...axis.values.map((v) => measure(formatTimeTick(v, axis.step, axis.unit))));
-                expect(widest + 12).toBeLessThanOrEqual(spacing);
+                expect(axis.values.length).toBeGreaterThanOrEqual(2);
+                // Label boxes as ScopePlot draws them: centred on the tick, the two at
+                // the edges of the plot drawn inward, the first and last with the unit.
+                const boxes = axis.values.map((value, i, all) => {
+                    const x = ((value - start) / (end - start)) * width;
+                    const text = formatTimeTick(value, axis.step, axis.unit) + (i === 0 || i === all.length - 1 ? ` ${axis.unit}` : '');
+                    const w = measure(text);
+                    const left = x < 24 ? x : width - x < 24 ? x - w : x - w / 2;
+                    return { left, right: left + w };
+                });
+                for (let i = 1; i < boxes.length; i++) {
+                    expect(boxes[i].left - boxes[i - 1].right, `${width}px ${start}..${end}`).toBeGreaterThanOrEqual(4);
+                }
             }
         }
+    });
+
+    it('takes ticks away at phone width instead of crowding them', () => {
+        // 0.1 s on a 260 px plot: six ticks 52 px apart would put "−80" under "−100 ms".
+        const axis = fitTimeTicks(-0.1, 0, 260, measure);
+        expect(axis.values).toEqual([-0.1, -0.05, 0]);
     });
 
     it('returns the plain ticks for an empty range or width', () => {

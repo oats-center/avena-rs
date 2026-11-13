@@ -14,11 +14,16 @@
  * is fixed, or {@link LATE_CHANNEL_TIMEOUT_MS} after the source finished, when the
  * channels still missing are fixed with what they have.
  *
+ * Every settled capture also goes into {@link Scope.history}, the last
+ * {@link HISTORY_LIMIT} of them, so an earlier one can be put back on screen
+ * ({@link Scope.view}) while the acquisition carries on underneath.
+ *
  * @module
  */
 import { parseFiniteInput } from './axis';
 import { DEFAULT_TRIGGER_SETTINGS, isTriggerMode, type ChannelPlotMode } from './channel';
 import type { ChannelView } from './channel-view.svelte';
+import type { Quantity } from './quantity';
 import { computeValueRange, formatClock } from './render';
 import { lowerBound, upperBound, type DataPoint } from './stream';
 import {
@@ -63,6 +68,58 @@ export interface CaptureFrame {
     data: ReadonlyMap<number, DataPoint[]>;
 }
 
+/** Most captures kept in {@link Scope.history}. */
+export const HISTORY_LIMIT = 20;
+/** Bytes one stored sample takes: its time and its value as 64-bit floats. */
+export const HISTORY_BYTES_PER_SAMPLE = 16;
+/**
+ * Largest stored slice of one channel, bytes (131,072 samples). A capture with a
+ * larger one keeps its summary only.
+ */
+export const HISTORY_MAX_SLICE_BYTES = 2 * 1024 * 1024;
+/** Most bytes of samples the history holds; beyond it the oldest captures are dropped. */
+export const HISTORY_MAX_BYTES = 64 * 1024 * 1024;
+
+/** The samples of one channel in a stored capture. */
+export interface CaptureSlice {
+    /** Sample times, Unix ms, ascending. */
+    times: Float64Array;
+    /** Values as drawn when the capture was taken; `NaN` for a gap or a missing sample. */
+    values: Float64Array;
+}
+
+/** One finished capture in {@link Scope.history}. */
+export interface CaptureRecord {
+    /** Number of the capture, counted from 1 for this scope. */
+    id: number;
+    /** Time of the sample that fired the trigger, Unix ms. */
+    triggerTime: number;
+    /** Start of the capture window, Unix ms. */
+    startTime: number;
+    /** End of the capture window, Unix ms. */
+    endTime: number;
+    /** Window before the trigger, seconds. */
+    preWindowSec: number;
+    /** Window after the trigger, seconds. */
+    postWindowSec: number;
+    /** Channels shown when the capture settled, in rail order. */
+    channels: number[];
+    /** Largest absolute value of each channel; `null` for a channel with no sample. */
+    peaks: ReadonlyMap<number, number | null>;
+    /**
+     * The samples of each channel, or `null` when a channel's slice is above
+     * {@link HISTORY_MAX_SLICE_BYTES}: such a capture cannot be viewed again.
+     */
+    slices: ReadonlyMap<number, CaptureSlice> | null;
+}
+
+/** Bytes of samples a stored capture holds. */
+const historyBytes = (record: CaptureRecord): number => {
+    let samples = 0;
+    for (const slice of record.slices?.values() ?? []) samples += slice.times.length;
+    return samples * HISTORY_BYTES_PER_SAMPLE;
+};
+
 /** The capture of an acquisition, or `null`. */
 const captureOf = (acquisition: Acquisition): TriggerCapture | null =>
     'capture' in acquisition ? acquisition.capture : null;
@@ -76,10 +133,12 @@ const windowOf = (buffer: DataPoint[], capture: TriggerCapture): DataPoint[] =>
  *
  * @param status - The scope's status.
  * @param triggerTime - Trigger time of the capture on screen, Unix ms.
- * @returns `Waiting`, `Collecting`, `Triggered hh:mm:ss.mmm` or `Held hh:mm:ss.mmm`;
- *   `""` in free run.
+ * @param viewedTime - Trigger time of the stored capture on screen instead, Unix ms.
+ * @returns `Viewing hh:mm:ss.mmm` for a stored capture; else `Waiting`, `Collecting`,
+ *   `Triggered hh:mm:ss.mmm` or `Held hh:mm:ss.mmm`; `""` in free run.
  */
-export function scopeStatusText(status: ScopeStatus, triggerTime: number | undefined): string {
+export function scopeStatusText(status: ScopeStatus, triggerTime: number | undefined, viewedTime?: number): string {
+    if (viewedTime !== undefined) return `Viewing ${formatClock(viewedTime)}`;
     switch (status) {
         case 'running':
             return '';
@@ -119,6 +178,17 @@ export class Scope {
     lastCapture = $state.raw<{ startTime: number; endTime: number } | null>(null);
     /** Whether channels with noise filters show filtered values. Not saved. */
     showFiltered = $state(true);
+    /** What geophone channels show; deflection needs a settled capture (see `quantity.ts`). */
+    quantity = $state<Quantity>('velocity');
+    /** The last {@link HISTORY_LIMIT} settled captures, newest first. Replaced, never changed in place. */
+    history = $state.raw<CaptureRecord[]>([]);
+    /**
+     * A stored capture put on screen by {@link Scope.view}, with its `id`; `null` for
+     * the live screen. The acquisition is not affected by it.
+     */
+    viewed = $state.raw<(CaptureFrame & { id: number }) | null>(null);
+    /** Number of the next capture. */
+    private nextId = 1;
 
     /** Edge detector state between batches. */
     private edge: EdgeState = FRESH_EDGE;
@@ -429,6 +499,96 @@ export class Scope {
         }
         this.settled = true;
         this.stale = true;
+        this.remember(capture);
+    }
+
+    /**
+     * Puts the settled capture at the front of {@link Scope.history}: its times, each
+     * shown channel's peak and, unless one is above {@link HISTORY_MAX_SLICE_BYTES}, a
+     * compact copy of each channel's samples. Then drops the oldest captures beyond
+     * {@link HISTORY_LIMIT} and {@link HISTORY_MAX_BYTES}.
+     */
+    private remember(capture: TriggerCapture): void {
+        const channels = this.shown.filter((channel) => this.pieces.has(channel));
+        const peaks = new Map<number, number | null>();
+        let slices: Map<number, CaptureSlice> | null = new Map();
+        for (const channel of channels) {
+            const piece = this.pieces.get(channel)!;
+            const keep = slices !== null && piece.length * HISTORY_BYTES_PER_SAMPLE <= HISTORY_MAX_SLICE_BYTES;
+            const slice = keep ? { times: new Float64Array(piece.length), values: new Float64Array(piece.length) } : null;
+            let peak: number | null = null;
+            for (let i = 0; i < piece.length; i++) {
+                const value = piece[i].value;
+                if (slice) {
+                    slice.times[i] = piece[i].timestamp;
+                    slice.values[i] = value;
+                }
+                if (Number.isFinite(value) && Math.abs(value) > (peak ?? -1)) peak = Math.abs(value);
+            }
+            peaks.set(channel, peak);
+            if (slice) slices!.set(channel, slice);
+            else slices = null;
+        }
+        const record: CaptureRecord = {
+            id: this.nextId++,
+            triggerTime: capture.triggerTime,
+            startTime: capture.startTime,
+            endTime: capture.endTime,
+            preWindowSec: capture.preWindowSec,
+            postWindowSec: capture.postWindowSec,
+            channels,
+            peaks,
+            slices
+        };
+        const history = [record, ...this.history].slice(0, HISTORY_LIMIT);
+        let bytes = history.reduce((sum, entry) => sum + historyBytes(entry), 0);
+        while (history.length > 1 && bytes > HISTORY_MAX_BYTES) bytes -= historyBytes(history.pop()!);
+        this.history = history;
+    }
+
+    /**
+     * Puts a stored capture on screen. The acquisition carries on underneath, and
+     * {@link Scope.viewLive} returns to it. Does nothing for a capture whose samples
+     * were not kept.
+     *
+     * @param index - Place in {@link Scope.history}, 0 for the newest.
+     * @returns `true` when the capture is now on screen.
+     */
+    view(index: number): boolean {
+        const record = this.history[index];
+        if (!record?.slices) return false;
+        const data = new Map<number, DataPoint[]>();
+        for (const [channel, slice] of record.slices) {
+            const points = new Array<DataPoint>(slice.times.length);
+            for (let i = 0; i < points.length; i++) points[i] = { timestamp: slice.times[i], value: slice.values[i] };
+            data.set(channel, points);
+        }
+        this.viewed = {
+            id: record.id,
+            triggerTime: record.triggerTime,
+            startTime: record.startTime,
+            endTime: record.endTime,
+            preWindowSec: record.preWindowSec,
+            postWindowSec: record.postWindowSec,
+            data
+        };
+        return true;
+    }
+
+    /** Returns from a stored capture to the live screen. */
+    viewLive(): void {
+        this.viewed = null;
+    }
+
+    /**
+     * Returns the time interval of a stored capture, for a download of it.
+     *
+     * @param index - Place in {@link Scope.history}, 0 for the newest.
+     * @returns Start and end of the capture window, Unix ms; `null` for no such capture.
+     */
+    captureInterval(index: number): { start: number; end: number } | null {
+        const record = this.history[index];
+        return record ? { start: record.startTime, end: record.endTime } : null;
     }
 
     /**

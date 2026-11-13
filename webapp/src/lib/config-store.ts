@@ -11,7 +11,7 @@
  */
 import type { KV } from "@nats-io/kv";
 import { normalizeLabJackConfig, type LabJackConfig } from "./labjack-config";
-import { closeQuietly, connect, type NatsService } from "./nats.svelte";
+import { closeQuietly, connectWithReason, type ConnectResult, type NatsService } from "./nats.svelte";
 import { labjackConfigKey } from "./subjects";
 
 /** KV bucket that holds the LabJack configs. */
@@ -66,18 +66,19 @@ export function clearSession(): void {
 }
 
 /** The shared connection (or the attempt to open it) and the login it belongs to. */
-let shared: { session: Session; service: Promise<NatsService | null> } | null = null;
+let shared: { session: Session; result: Promise<ConnectResult> } | null = null;
 
 /** Closes the shared connection, if any, and empties the config cache. */
 function dropShared(): void {
   const previous = shared;
   shared = null;
-  previous?.service.then(closeQuietly);
+  previous?.result.then((result) => closeQuietly(result.ok ? result.service : null));
   configStore.forget();
 }
 
 /**
- * Returns the session's connection to central NATS, opening it on first use.
+ * Returns the session's connection to central NATS, opening it on first use, or why it
+ * could not be opened.
  *
  * All pages share this one connection: they subscribe and unsubscribe on it and never
  * close it. It is opened again only after it has closed (the client itself reconnects
@@ -86,26 +87,51 @@ function dropShared(): void {
  * then closed and the cached configs are forgotten. Callers that arrive while it is
  * being opened wait for the same attempt.
  *
+ * A failed attempt is not kept, whether `connectWithReason` resolved to a failure or threw, so
+ * the next call connects again even with the same login data.
+ *
+ * @param login - Login data to connect with. Default: {@link readSession}.
+ * @returns The connected service, or the reason there is none (`other` without login
+ *   data). Never rejects.
+ */
+export function openSharedConnection(login: Session | null = readSession()): Promise<ConnectResult> {
+  if (!login) return Promise.resolve({ ok: false, reason: "other", message: "Not logged in" });
+  if (shared && shared.session.server === login.server && shared.session.creds === login.creds) {
+    return shared.result;
+  }
+  dropShared();
+  const attempt = (async (): Promise<ConnectResult> => {
+    try {
+      return await connectWithReason(login.server, login.creds);
+    } catch (error) {
+      console.error("Connecting to NATS threw:", error);
+      return { ok: false, reason: "other", message: error instanceof Error && error.message ? error.message : "Connection failed" };
+    }
+  })();
+  const holder = { session: login, result: attempt };
+  shared = holder;
+  const release = () => {
+    if (shared === holder) shared = null;
+  };
+  attempt.then((result) => {
+    if (result.ok) result.service.connection.closed().then(release);
+    else release();
+  });
+  return attempt;
+}
+
+/**
+ * Returns the session's connection to central NATS, opening it on first use.
+ *
+ * Same connection and rules as {@link openSharedConnection}, without the reason for a
+ * failure.
+ *
  * @param login - Login data to connect with. Default: {@link readSession}.
  * @returns The connected service, or `null` without login data or when no connection
  *   can be opened.
  */
 export function sharedConnection(login: Session | null = readSession()): Promise<NatsService | null> {
-  if (!login) return Promise.resolve(null);
-  if (shared && shared.session.server === login.server && shared.session.creds === login.creds) {
-    return shared.service;
-  }
-  dropShared();
-  const holder = { session: login, service: connect(login.server, login.creds) };
-  shared = holder;
-  const release = () => {
-    if (shared === holder) shared = null;
-  };
-  holder.service.then((service) => {
-    if (service) service.connection.closed().then(release);
-    else release();
-  });
-  return holder.service;
+  return openSharedConnection(login).then((result) => (result.ok ? result.service : null));
 }
 
 /** Outcome of {@link ConfigStore.save}. */

@@ -3,11 +3,11 @@ import type { NatsService } from './nats.svelte';
 
 const connect = vi.hoisted(() => vi.fn());
 vi.mock('./nats.svelte', () => ({
-    connect,
+    connectWithReason: connect,
     closeQuietly: (service: NatsService | null) => void service?.connection.close()
 }));
 
-import { ConfigStore, clearSession, configStore, readSession, sharedConnection, writeSession } from './config-store';
+import { ConfigStore, clearSession, configStore, openSharedConnection, readSession, sharedConnection, writeSession } from './config-store';
 
 type Revision = { key: string; operation: 'PUT' | 'DEL' | 'PURGE'; value: string };
 
@@ -236,7 +236,7 @@ describe('session and shared connection', () => {
 
     it('opens one connection per session and reuses it', async () => {
         const first = fakeConnection();
-        connect.mockResolvedValueOnce(first.service);
+        connect.mockResolvedValueOnce({ ok: true, service: first.service });
         expect(await sharedConnection()).toBeNull();
         const login = { server: 'ws://nats', creds: 'CREDS' };
         const opening = sharedConnection(login);
@@ -252,20 +252,27 @@ describe('session and shared connection', () => {
         writeSession({ server: 'ws://nats', creds: 'CREDS' });
         const first = fakeConnection();
         const second = fakeConnection();
-        connect.mockResolvedValueOnce(null).mockResolvedValueOnce(first.service).mockResolvedValueOnce(second.service);
-        expect(await sharedConnection()).toBeNull();
+        const refused = { ok: false, reason: 'auth', message: 'The server rejected these credentials' };
+        connect
+            .mockResolvedValueOnce(refused)
+            .mockRejectedValueOnce(new Error('boom'))
+            .mockResolvedValueOnce({ ok: true, service: first.service })
+            .mockResolvedValueOnce({ ok: true, service: second.service });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        expect(await openSharedConnection()).toEqual(refused);
+        expect(await openSharedConnection()).toEqual({ ok: false, reason: 'other', message: 'boom' });
         expect(await sharedConnection()).toBe(first.service);
         first.end();
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(await sharedConnection()).toBe(second.service);
-        expect(connect).toHaveBeenCalledTimes(3);
+        expect(connect).toHaveBeenCalledTimes(4);
     });
 
     it('closes the connection and forgets the configs on logout or another login', async () => {
         writeSession({ server: 'ws://nats', creds: 'CREDS' });
         const first = fakeConnection();
         const second = fakeConnection();
-        connect.mockResolvedValueOnce(first.service).mockResolvedValueOnce(second.service);
+        connect.mockResolvedValueOnce({ ok: true, service: first.service }).mockResolvedValueOnce({ ok: true, service: second.service });
         await sharedConnection();
         const forget = vi.spyOn(configStore, 'forget');
         await sharedConnection({ server: 'ws://nats', creds: 'OTHER' });

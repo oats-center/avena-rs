@@ -257,11 +257,13 @@ export function formatTimeTick(value: number, step: number, unit: 'ms' | 's'): s
 /**
  * Picks time ticks for an axis `widthPx` wide.
  *
- * Starts from about one tick per `preferredSpacingPx`. When that gives fewer than
- * `minTicks` ticks (a narrow plot, where the 1-2-5 rounding can leave only the two
- * ends), it tries denser steps and keeps the densest one whose labels still fit
- * between neighbouring ticks with `gapPx` to spare, stopping once `minTicks` is
- * reached. Labels never overlap: a denser step is used only if its widest label fits.
+ * Starts from about one tick per `preferredSpacingPx` and takes ticks away until the
+ * labels fit: the first and last label carry the unit and may be drawn inward from
+ * their tick, so one of them plus half of the widest other label, plus `gapPx`, must
+ * fit between two ticks. When the preferred spacing gives fewer than `minTicks` ticks
+ * (a narrow plot, where the 1-2-5 rounding can leave only the two ends), it tries
+ * denser steps instead and keeps the densest one that still fits, stopping once
+ * `minTicks` is reached.
  *
  * @param start - Range start, seconds.
  * @param end - Range end, seconds.
@@ -285,14 +287,27 @@ export function fitTimeTicks(
     const baseMax = Math.max(2, Math.floor(width / preferred) + 1);
     let best = timeAxisTicks(start, end, baseMax);
     const span = Math.abs(end - start);
-    if (best.values.length >= minTicks || !(span > 0) || width <= 0) return best;
+    if (!(span > 0) || width <= 0) return best;
 
+    // The first and last label carry the unit and are drawn inward from their tick
+    // when it is at the edge of the plot, so they need more room than the others.
     const fits = (axis: TimeAxisTicks) => {
+        const count = axis.values.length;
+        if (count < 2) return true;
+        const label = (value: number) => formatTimeTick(value, axis.step, axis.unit);
         const spacing = (width * axis.step) / span;
-        const widest = Math.max(0, ...axis.values.map((v) => measure(formatTimeTick(v, axis.step, axis.unit))));
-        return widest + gap <= spacing;
+        const widest = Math.max(...axis.values.map((value) => measure(label(value))));
+        const edge = Math.max(
+            measure(`${label(axis.values[0])} ${axis.unit}`),
+            measure(`${label(axis.values[count - 1])} ${axis.unit}`)
+        );
+        return (count === 2 ? 2 * edge : edge + widest / 2) + gap <= spacing;
     };
-    for (let maxTicks = baseMax + 1; maxTicks <= baseMax + 10; maxTicks++) {
+    let maxTicks = baseMax;
+    while (maxTicks > 2 && !fits(best)) best = timeAxisTicks(start, end, --maxTicks);
+    if (maxTicks < baseMax || best.values.length >= minTicks) return best;
+
+    for (maxTicks = baseMax + 1; maxTicks <= baseMax + 10; maxTicks++) {
         const candidate = timeAxisTicks(start, end, maxTicks);
         if (candidate.values.length <= best.values.length) continue;
         if (!fits(candidate)) break;
@@ -302,30 +317,63 @@ export function fitTimeTicks(
     return best;
 }
 
-/** Smallest automatic grid step, so a flat signal does not collapse the axis. */
-const MIN_AUTO_Y_STEP = 0.01;
+/** A value-axis range. */
+export interface AxisRange {
+    low: number;
+    high: number;
+}
+
+/** Share of the data span left free above and below the data by {@link fitYRange}. */
+export const Y_PADDING = 0.1;
 
 /**
- * Turns data extrema into a Y range with round grid lines.
- *
- * Pads the span by 20 %, picks a step of 1, 2 or 5 times a power of ten (at least
- * 0.01) for `divisions` grid intervals, and snaps the lower edge to a multiple of the
- * step around the midpoint.
+ * Fits a Y range to data extrema: the data span plus {@link Y_PADDING} of it on each
+ * side. A flat signal gets a span of 1e-5, or 1e-4 of its value when that is larger,
+ * so the axis never collapses.
  *
  * @param extrema - Data minimum and maximum.
- * @param divisions - Number of grid intervals.
- * @returns The `low` and `high` edges of the axis and the grid `step`.
+ * @returns The `low` and `high` edges of the axis.
  */
-export function autoYRange(
-    extrema: { min: number; max: number },
-    divisions: number
-): { low: number; high: number; step: number } {
+export function fitYRange(extrema: { min: number; max: number }): AxisRange {
     const midpoint = (extrema.min + extrema.max) / 2;
-    const span = Math.max(extrema.max - extrema.min, MIN_AUTO_Y_STEP * divisions) * 1.2;
-    const step = Math.max(MIN_AUTO_Y_STEP, niceStepUp(span / divisions));
-    const total = step * divisions;
-    const low = Number((Math.floor((midpoint - total / 2) / step) * step).toFixed(6));
-    return { low, high: Number((low + total).toFixed(6)), step };
+    const span = Math.max(extrema.max - extrema.min, 1e-5, Math.abs(midpoint) * 1e-4);
+    const half = (span / 2) * (1 + 2 * Y_PADDING);
+    return { low: midpoint - half, high: midpoint + half };
+}
+
+/**
+ * Keeps an automatic Y range steady from frame to frame.
+ *
+ * The range widens at once to hold the new fit. It never narrows a little: it stays
+ * until the fit is narrower than `shrinkBelow` of it, then it becomes the fit. So noise
+ * peaks do not make the axis breathe, and it is at most `1 / shrinkBelow` times wider
+ * than the fit.
+ *
+ * @param previous - Range drawn last, or `null` for none.
+ * @param fit - Range the data in view asks for, from {@link fitYRange}.
+ * @param shrinkBelow - Share of the drawn span below which the range shrinks to the fit.
+ * @returns The range to draw; `previous` itself when nothing changes.
+ */
+export function stableYRange(previous: AxisRange | null, fit: AxisRange, shrinkBelow: number = 0.7): AxisRange {
+    if (!previous) return fit;
+    const low = Math.min(previous.low, fit.low);
+    const high = Math.max(previous.high, fit.high);
+    if (fit.high - fit.low < shrinkBelow * (high - low)) return fit;
+    return low === previous.low && high === previous.high ? previous : { low, high };
+}
+
+/**
+ * Picks round value ticks inside `[low, high]`: multiples of 1, 2 or 5 times a power
+ * of ten, at most `maxTicks` of them.
+ *
+ * @param low - Lower edge of the axis.
+ * @param high - Upper edge of the axis.
+ * @param maxTicks - Most ticks wanted, at least 2.
+ * @returns The tick `values`, ascending, and their `step`.
+ */
+export function valueAxisTicks(low: number, high: number, maxTicks: number): { step: number; values: number[] } {
+    const { step, values } = timeAxisTicks(low, high, maxTicks);
+    return { step, values };
 }
 
 /**
@@ -333,13 +381,27 @@ export function autoYRange(
  *
  * @param value - Tick value.
  * @param step - Distance between ticks: 1 or more gives no more than 2 decimals,
- *   smaller steps up to 6.
+ *   smaller steps up to 8.
  * @returns The number without unit, with `−` for negative values.
  */
 export function formatAxisValue(value: number, step: number): string {
-    const decimals = step >= 1 ? (Number.isInteger(step) ? 0 : 2) : Math.min(6, Math.max(2, Math.ceil(-Math.log10(step) - 1e-9)));
+    const decimals = step >= 1 ? (Number.isInteger(step) ? 0 : 2) : Math.min(8, Math.max(2, Math.ceil(-Math.log10(step) - 1e-9)));
     const text = value.toFixed(decimals);
     return (Number(text) === 0 ? (0).toFixed(decimals) : text).replace('-', '−');
+}
+
+/**
+ * Formats the time between two cursors, with the frequency it is the period of.
+ *
+ * @param seconds - Time between the cursors, seconds; its sign is ignored.
+ * @returns E.g. `Δt 12.4 ms · 80.6 Hz`, or `Δt 2.500 s · 0.4 Hz`; no frequency for 0.
+ */
+export function formatCursorSpan(seconds: number): string {
+    const span = Math.abs(seconds);
+    const time = span < 1 ? `${(span * 1000).toFixed(span < 0.1 ? 1 : 0)} ms` : `${span.toFixed(3)} s`;
+    if (!(span > 0)) return `Δt ${time}`;
+    const hertz = 1 / span;
+    return `Δt ${time} · ${hertz >= 100 ? hertz.toFixed(0) : Number(hertz.toPrecision(3))} Hz`;
 }
 
 /**

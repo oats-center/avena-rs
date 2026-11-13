@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ChannelView } from './channel-view.svelte';
-import { LATE_CHANNEL_TIMEOUT_MS, Scope, scopeStatusText } from './scope.svelte';
+import { HISTORY_LIMIT, HISTORY_MAX_SLICE_BYTES, LATE_CHANNEL_TIMEOUT_MS, Scope, scopeStatusText } from './scope.svelte';
 import { formatClock } from './render';
 
 type Mode = 'trigger_normal' | 'trigger_single';
@@ -338,5 +338,117 @@ describe('Scope', () => {
         expect(scopeStatusText('running', undefined)).toBe('');
         expect(scopeStatusText('waiting', undefined)).toBe('Waiting');
         expect(scopeStatusText('collecting', 5)).toBe('Collecting');
+    });
+
+    it('names a stored capture on screen instead of the acquisition', () => {
+        const t = new Date(2026, 0, 2, 3, 4, 5, 67).getTime();
+        expect(scopeStatusText('waiting', undefined, t)).toBe('Viewing 03:04:05.067');
+        expect(scopeStatusText('running', undefined, t)).toBe('Viewing 03:04:05.067');
+    });
+});
+
+describe('Scope capture history', () => {
+    const burst = [...low(60), ...high(80)];
+
+    it('keeps every settled capture, newest first, with its window, peaks and samples', () => {
+        const { scope, feed, feedAll, frameAt } = rig('trigger_normal');
+        expect(scope.history).toEqual([]);
+        feed(0, burst);
+        feed(1, [...low(60), ...new Array<number>(80).fill(-2.5)]);
+        expect(scope.history).toEqual([]);
+        const first = frameAt()!;
+        expect(scope.history).toHaveLength(1);
+        // Settling again changes nothing: one record per capture.
+        frameAt(10);
+        expect(scope.history).toHaveLength(1);
+        const second = feedAll(burst) + 60;
+        frameAt(20);
+
+        expect(scope.history.map((record) => record.id)).toEqual([2, 1]);
+        expect(scope.history[0]).toMatchObject({ triggerTime: second, startTime: second - 40, endTime: second + 60, channels: [0, 1] });
+        const record = scope.history[1];
+        expect(record).toMatchObject({
+            triggerTime: first.triggerTime,
+            startTime: first.startTime,
+            endTime: first.endTime,
+            preWindowSec: first.preWindowSec,
+            postWindowSec: first.postWindowSec
+        });
+        expect(Array.from(record.peaks)).toEqual([[0, 1], [1, 2.5]]);
+        const slice = record.slices!.get(1)!;
+        expect(Array.from(slice.times)).toEqual(first.data.get(1)!.map((point) => point.timestamp));
+        expect(Array.from(slice.values)).toEqual(first.data.get(1)!.map((point) => point.value));
+    });
+
+    it('gives the interval of a stored capture for a download', () => {
+        const { scope, feedAll, frameAt } = rig('trigger_single');
+        const t = feedAll(burst) + 60;
+        frameAt();
+        expect(scope.captureInterval(0)).toEqual({ start: t - 40, end: t + 60 });
+        expect(scope.captureInterval(1)).toBeNull();
+        expect(scope.captureInterval(-1)).toBeNull();
+    });
+
+    it('shows a stored capture while the acquisition carries on, and returns to live', () => {
+        const { scope, feedAll, frameAt } = rig('trigger_normal');
+        const first = feedAll(burst) + 60;
+        const firstFrame = frameAt()!;
+        feedAll(burst);
+        frameAt(10);
+        expect(scope.viewed).toBeNull();
+        expect(scope.view(1)).toBe(true);
+        expect(scope.viewed).toMatchObject({ id: 1, triggerTime: first, startTime: first - 40, endTime: first + 60 });
+        expect(scope.viewed!.data.get(0)).toEqual(firstFrame.data.get(0)!.map(({ timestamp, value }) => ({ timestamp, value })));
+        // A third capture arrives underneath: the screen stays, the history moves on.
+        const third = feedAll(burst) + 60;
+        frameAt(20);
+        expect(scope.status).toBe('triggered');
+        expect(scope.frame!.triggerTime).toBe(third);
+        expect(scope.viewed!.id).toBe(1);
+        expect(scope.history.map((record) => record.id)).toEqual([3, 2, 1]);
+        scope.viewLive();
+        expect(scope.viewed).toBeNull();
+        expect(scope.view(7)).toBe(false);
+    });
+
+    it('survives arming and a change of mode, and drops the oldest beyond the limit', () => {
+        const { scope, feedAll, frameAt } = rig('trigger_single');
+        for (let i = 0; i < HISTORY_LIMIT + 3; i++) {
+            feedAll(burst);
+            frameAt(i);
+            scope.arm();
+        }
+        scope.setMode('free_run');
+        expect(scope.history).toHaveLength(HISTORY_LIMIT);
+        expect(scope.history[0].id).toBe(HISTORY_LIMIT + 3);
+        expect(scope.history[HISTORY_LIMIT - 1].id).toBe(4);
+    });
+
+    it('keeps only the summary of a capture too large to store', () => {
+        const views = new Map([[0, new ChannelView(0)]]);
+        const scope = new Scope(views, 140);
+        scope.setShown([0]);
+        scope.setMode('trigger_single');
+        const buffer = views.get(0)!.live.buffer;
+        let next = 1000;
+        const feed = (value: number, count: number) => {
+            for (let done = 0; done < count; done += 5000) {
+                const chunk = Array.from({ length: Math.min(5000, count - done) }, () => ({ timestamp: next++, value }));
+                for (const point of chunk) buffer.push(point);
+                scope.onChunk(0, buffer.length - chunk.length, false, chunk);
+            }
+        };
+        feed(-1, 60_000);
+        feed(3, 90_000);
+        scope.settle(0);
+        expect(scope.status).toBe('held');
+        const record = scope.history[0];
+        expect(record.endTime - record.startTime).toBe(140_000);
+        expect(140_001 * 16).toBeGreaterThan(HISTORY_MAX_SLICE_BYTES);
+        expect(record.slices).toBeNull();
+        expect(record.peaks.get(0)).toBe(3);
+        expect(scope.view(0)).toBe(false);
+        expect(scope.viewed).toBeNull();
+        expect(scope.captureInterval(0)).toEqual({ start: record.startTime, end: record.endTime });
     });
 });

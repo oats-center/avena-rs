@@ -1,9 +1,11 @@
 <script lang="ts">
     import { onMount, onDestroy } from "svelte";
     import { clearSession, configStore, readSession, sharedConnection } from "$lib/config-store";
+    import DeviceCard from "$lib/components/DeviceCard.svelte";
     import DeviceSetup from "$lib/components/DeviceSetup.svelte";
-    import { channelsOf, findSensorType, newLabJackConfig, type LabJackConfig } from "$lib/labjack-config";
-    import { inputRange } from "$lib/rate-limit";
+    import { planSparklines } from "$lib/device-live";
+    import { newLabJackConfig, type LabJackConfig } from "$lib/labjack-config";
+    import type { NatsService } from "$lib/nats.svelte";
 
     /** Where the first load (or a retry) stands. Cards and "Add" exist only in `ready`. */
     type Load =
@@ -24,6 +26,13 @@
      */
     let labjacks = $state<Map<string, LabJackConfig>>(new Map());
     let load = $state<Load>({ s: "loading" });
+    /** The shared connection the cards subscribe on; `null` until the first load. */
+    let service = $state.raw<NatsService | null>(null);
+    /**
+     * Which cards draw sparklines, in card order: the page's cards share one bandwidth
+     * budget (see `planSparklines`); the others only probe for their state.
+     */
+    const sparklines = $derived(planSparklines(Array.from(labjacks.values(), (config) => config.sensor_settings)));
     let editor = $state<Editor>({ s: "closed" });
     /** Why the last save failed; shown at the top of the setup screen. */
     let saveError = $state<string>("");
@@ -83,6 +92,7 @@
             }
             const configs = await configStore.list();
             if (generation !== loadGeneration) return;
+            service = connected;
             labjacks = configs;
             load = { s: "ready" };
         } catch (err) {
@@ -168,24 +178,6 @@
         clearSession();
         window.location.href = "/";
     }
-
-    /**
-     * Groups a config's channels by sensor type for its card.
-     *
-     * @param config - The device.
-     * @returns One entry per sensor type and unit, in channel order: the type's label,
-     *   the channel names (`AIN<n>` for a channel without one) and the unit.
-     */
-    function channelGroups(config: LabJackConfig): { label: string; names: string[]; unit: string }[] {
-        const groups = new Map<string, { label: string; names: string[]; unit: string }>();
-        for (const row of channelsOf(config.sensor_settings)) {
-            const unit = row.unit ?? "";
-            const id = `${row.format} ${unit}`;
-            if (!groups.has(id)) groups.set(id, { label: findSensorType(row.format)?.label ?? row.format, names: [], unit });
-            groups.get(id)!.names.push(row.name ?? `AIN${row.channel}`);
-        }
-        return [...groups.values()];
-    }
 </script>
 
 <!--
@@ -205,10 +197,17 @@ KV bucket `avenabox`, through `configStore`:
   box or source moves it to the new key and then deletes the old one), deletes a config
   key on delete.
 
-The page subscribes to no subjects. A card shows the name, Recording or Stopped (the
-config's `labjack_on_off` flag, not whether the box is running), scan rate, channel
-count, input range, and one line per sensor type with its channel names and unit. The
-card body links to `/labjacks/plots/<asset_number>?key=<kv key>`; the settings button
+Each card (`DeviceCard`) shows the name, a live state, scan rate, channel count, input
+range and its channels. The state comes from the device's live subjects
+(`avenars.<site>.<box>.<source>.live.chNN`, core NATS subscriptions on the shared
+connection): Recording while messages arrive, No data when `labjack_on_off` is set but
+none arrived for 5 s, Stopped when it is not. All cards together may receive 20 kS/s
+(scan rate x channels, `planSparklines` in `$lib/device-live`): a device inside that
+budget subscribes to its first 6 channels and draws each as a 5 s sparkline with its
+latest calibrated value; any other device receives one message every 2 s from one
+channel, for the state only. Cards unsubscribe when the page is left, the setup screen
+opens or their config changes. The card body links to
+`/labjacks/plots/<asset_number>?key=<kv key>`; the settings button
 opens `DeviceSetup` in place of the list, as does the "Add device" tile with a starter
 config. Delete is inside the setup screen. A failed delete, or a move that left its old
 key behind, is a dismissible line above the cards.
@@ -265,35 +264,9 @@ key behind, is a dismissible line above the cards.
                 </p>
             {:else if load.s === "ready"}
                 <div class="grid grid-cols-[repeat(auto-fill,minmax(min(340px,100%),1fr))] gap-5">
-                    {#each labjacks as [key, config] (key)}
-                        {@const sensor = config.sensor_settings}
-                        <article class="panel flex flex-col" data-device={key}>
-                            <a href={`/labjacks/plots/${config.asset_number}?key=${encodeURIComponent(key)}`} class="flex flex-1 flex-col gap-[18px] p-5 pb-4">
-                                <div class="flex items-baseline justify-between gap-3">
-                                    <h2 class="text-xl font-semibold">{config.labjack_name}</h2>
-                                    <span class="flex items-center gap-2 text-[13px] {sensor.labjack_on_off ? 'text-success' : 'text-muted'}">
-                                        <span class="h-2 w-2 rounded-full bg-current"></span>{sensor.labjack_on_off ? "Recording" : "Stopped"}
-                                    </span>
-                                </div>
-                                <div class="num flex gap-5 text-sm text-soft">
-                                    <span>{sensor.scan_rate_hz} Hz</span><span>{sensor.channels_enabled.length} ch</span><span>{inputRange(sensor.gains)}</span>
-                                </div>
-                                <ul class="flex flex-col gap-1.5 text-[13px]">
-                                    {#each channelGroups(config) as group}
-                                        <li class="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2.5">
-                                            <span class="text-muted">{group.label}</span>
-                                            <span class="truncate">{group.names.join(" · ")}</span>
-                                            <span class="num text-soft">{group.unit}</span>
-                                        </li>
-                                    {/each}
-                                </ul>
-                            </a>
-                            <div class="flex justify-end border-t border-line px-2 py-1">
-                                <button type="button" class="btn-icon" aria-label="Device settings" onclick={() => setEditor({ s: "editing", key, original: config })}>
-                                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h7M14 5h1M3 13h1M8 13h7"/><circle cx="12" cy="5" r="2"/><circle cx="6" cy="13" r="2"/></svg>
-                                </button>
-                            </div>
-                        </article>
+                    {#each Array.from(labjacks) as [key, config], index (key)}
+                        <DeviceCard id={key} {config} {service} sparklines={sparklines[index] ?? false}
+                            onEdit={() => setEditor({ s: "editing", key, original: config })} />
                     {/each}
                     <button type="button" id="add-device" class="flex min-h-[240px] items-center justify-center gap-2.5 rounded-xl border border-dashed border-edge text-[15px] text-muted hover:text-base-content"
                         onclick={() => setEditor({ s: "adding", draft: newLabJackConfig() })}>

@@ -99,7 +99,7 @@ function buildServerCandidates(serverName: string): string[] {
 /**
  * Open connection to central NATS plus the KV manager bound to it.
  *
- * Returned by {@link connect} and used by the config store, the live feed and the
+ * Returned by {@link connectWithReason} and {@link connect} and used by the config store, the live feed and the
  * exporter client.
  */
 export class NatsService {
@@ -145,13 +145,134 @@ export class NatsService {
   }
 }
 
+/** Why {@link connectWithReason} could not open a connection. */
+export type ConnectFailure =
+  /** The WebSocket did not open: wrong host or port, server down, DNS, or a timeout. */
+  | "unreachable"
+  /** The server answered and refused the credentials (violation, expired, revoked). */
+  | "auth"
+  /** The credentials text is not a NATS `.creds` file, or its seed does not decode. */
+  | "creds-file"
+  /** The page was loaded over HTTPS and the URL is `ws://`, which browsers block. */
+  | "mixed-content"
+  /** Anything else; `message` is the server's or the client's own text. */
+  | "other";
+
+/** Outcome of {@link connectWithReason}. `message` is one short line for the login page. */
+export type ConnectResult =
+  | { ok: true; service: NatsService }
+  | { ok: false; reason: ConnectFailure; message: string };
+
+/** Opens a NATS connection; `wsconnect` outside tests. */
+export type Dial = (options: ConnectionOptions) => Promise<NatsConnection>;
+
+/**
+ * Reports whether text has the two blocks of a NATS `.creds` file.
+ *
+ * @param text - Contents of the chosen file.
+ * @returns `true` if it holds both a `BEGIN NATS USER JWT` and a `BEGIN USER NKEY SEED`
+ *   block. The blocks' contents are not checked.
+ */
+export function isCredsFile(text: string): boolean {
+  return text.includes("BEGIN NATS USER JWT") && text.includes("BEGIN USER NKEY SEED");
+}
+
+/**
+ * Reports whether the browser blocks a WebSocket URL as mixed content.
+ *
+ * @param url - Candidate URL, scheme in lower case.
+ * @returns `true` for a `ws:` URL on a page loaded over HTTPS, unless the host is the
+ *   local machine (`localhost`, `127.0.0.1`, `[::1]`), which browsers allow.
+ */
+function isMixedContent(url: string): boolean {
+  if (typeof window === "undefined" || window.location?.protocol !== "https:") return false;
+  if (!url.startsWith("ws:")) return false;
+  try {
+    return !["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sorts an error thrown while connecting into a {@link ConnectFailure}.
+ *
+ * Uses the client's error classes by `name` (so it also works across bundles) and, for
+ * server texts the client has no class for, the message:
+ * - `AuthorizationError`, `UserAuthenticationExpiredError`, or a message naming an
+ *   authorization violation or an expired or revoked authentication: `auth`.
+ * - `unable to parse credentials` (the creds authenticator) or an `NKeysError` (the
+ *   seed does not decode): `creds-file`.
+ * - A `SecurityError` (`new WebSocket("ws://…")` on an HTTPS page): `mixed-content`.
+ * - `ConnectionError` (the socket's `error` event, or "connection refused") or
+ *   `TimeoutError` (no answer within the client's 20 s): `unreachable`.
+ * - Anything else: `other`.
+ *
+ * @param error - The value `wsconnect` rejected with.
+ * @returns The class of the failure.
+ */
+export function classifyConnectError(error: unknown): ConnectFailure {
+  const name = error instanceof Error ? error.name : "";
+  const text = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
+  if (
+    name === "AuthorizationError" ||
+    name === "UserAuthenticationExpiredError" ||
+    /authorization violation|authentication (expired|revoked|timeout)|revoked/.test(text)
+  ) {
+    return "auth";
+  }
+  if (name === "NKeysError" || text.includes("unable to parse credentials")) return "creds-file";
+  if (name === "SecurityError") return "mixed-content";
+  if (name === "ConnectionError" || name === "TimeoutError" || text.includes("connection refused")) {
+    return "unreachable";
+  }
+  return "other";
+}
+
+/** Which failure to report when the candidate URLs fail differently: the highest. */
+const FAILURE_RANK: Record<ConnectFailure, number> = {
+  unreachable: 0,
+  "mixed-content": 1,
+  other: 2,
+  "creds-file": 3,
+  auth: 3
+};
+
+/**
+ * Writes the login page's line for a failure.
+ *
+ * @param reason - Class of the failure.
+ * @param server - Server text as typed, trimmed.
+ * @param error - The error behind it, if any.
+ * @returns One short sentence without a full stop.
+ */
+function failureMessage(reason: ConnectFailure, server: string, error: unknown): string {
+  const text = error instanceof Error ? error.message : "";
+  switch (reason) {
+    case "unreachable":
+      return `Can't reach ${server}`;
+    case "auth":
+      return /expired/i.test(text) ? "These credentials have expired" : "The server rejected these credentials";
+    case "creds-file":
+      return "Not a NATS credentials file";
+    case "mixed-content":
+      return "This page is https, so the server must be wss://";
+    default:
+      return text || "Connection failed";
+  }
+}
+
 /**
  * Connects to central NATS over WebSocket and creates a KV manager.
  *
- * Tries each URL from `buildServerCandidates` in order and returns the first
- * connection that succeeds. TLS is turned off explicitly for `ws:` URLs. Every
- * failure is logged to the console, and the function resolves to `null` instead of
- * rejecting.
+ * Checks first that the credentials text is a `.creds` file ({@link isCredsFile}), then
+ * tries each URL from `buildServerCandidates` in order and returns the first
+ * connection that succeeds. A `ws:` URL the browser would block as mixed content is
+ * not tried. TLS is turned off explicitly for `ws:` URLs. Every failure is logged to
+ * the console with its raw error, and the function resolves to a failure instead of
+ * rejecting. When the candidates fail differently, the most telling failure is
+ * returned (refused credentials over an unreachable server), and refused or
+ * unreadable credentials end the attempts at once.
  *
  * The KV manager's JetStream client skips the JetStream account check
  * (`checkAPI: false`), which would otherwise cost one extra round trip each time a
@@ -166,8 +287,84 @@ export class NatsService {
  *   scheme is filled in from the page protocol, and the other scheme is tried next.
  * @param credentialsContent - Contents of a `.creds` file, not a path. Omit to
  *   connect without credentials.
- * @returns The connected service, or `null` if the server text is blank, the
- *   credentials authenticator cannot be built, or no candidate URL connects.
+ * @param dial - Opens the connection. Default: `wsconnect`; tests pass a fake.
+ * @returns The connected service, or why there is none (see {@link ConnectFailure}).
+ *
+ * @example
+ * ```ts
+ * const result = await connectWithReason("nats1.oats:8080", credsText);
+ * if (!result.ok) throw new Error(result.message);
+ * const nats = result.service;
+ * ```
+ */
+export async function connectWithReason(
+  serverName: string,
+  credentialsContent?: string,
+  dial: Dial = wsconnect
+): Promise<ConnectResult> {
+  const typed = serverName.trim();
+  const servers = buildServerCandidates(serverName);
+  if (servers.length === 0) return { ok: false, reason: "other", message: "Enter a server URL" };
+  const fail = (reason: ConnectFailure, error?: unknown): ConnectResult => ({
+    ok: false,
+    reason,
+    message: failureMessage(reason, typed, error)
+  });
+
+  const connectionOptions: ConnectionOptions = { maxReconnectAttempts: -1 };
+  if (credentialsContent) {
+    if (!isCredsFile(credentialsContent)) {
+      console.error("The credentials text has no NATS USER JWT and USER NKEY SEED blocks.");
+      return fail("creds-file");
+    }
+    try {
+      const creds = textEncoder.encode(credentialsContent);
+      connectionOptions.authenticator = credsAuthenticator(creds);
+    } catch (error) {
+      console.error("Failed to process credentials:", error);
+      return fail("creds-file", error);
+    }
+  }
+
+  let worst: { reason: ConnectFailure; error?: unknown } | null = null;
+  const note = (reason: ConnectFailure, error?: unknown) => {
+    if (!worst || FAILURE_RANK[reason] > FAILURE_RANK[worst.reason]) worst = { reason, error };
+  };
+  for (const server of servers) {
+    if (isMixedContent(server)) {
+      console.error(`Not connecting to ${server}: an https page cannot open a ws:// WebSocket.`);
+      note("mixed-content");
+      continue;
+    }
+    try {
+      // Candidates come from `URL.toString()`, so the scheme is already lower case.
+      const nc = await dial({
+        ...connectionOptions,
+        servers: server,
+        tls: server.startsWith("ws:") ? null : undefined
+      });
+      const kvm = new Kvm(jetstream(nc, { checkAPI: false }));
+      return { ok: true, service: new NatsService(nc, kvm) };
+    } catch (error) {
+      console.error(`Failed to connect to NATS at ${server}:`, error);
+      const reason = classifyConnectError(error);
+      note(reason, error);
+      if (FAILURE_RANK[reason] === FAILURE_RANK.auth) break;
+    }
+  }
+
+  const { reason, error } = worst!;
+  return fail(reason, error);
+}
+
+/**
+ * Connects like {@link connectWithReason}, without the reason for a failure.
+ *
+ * @param serverName - Server text as typed, e.g. `nats1.oats:8080`.
+ * @param credentialsContent - Contents of a `.creds` file, not a path. Omit to
+ *   connect without credentials.
+ * @returns The connected service, or `null` when no connection could be opened
+ *   (logged). Never rejects.
  *
  * @example
  * ```ts
@@ -176,42 +373,8 @@ export class NatsService {
  * ```
  */
 export async function connect(serverName: string, credentialsContent?: string): Promise<NatsService | null> {
-  const servers = buildServerCandidates(serverName);
-  if (servers.length === 0) return null;
-
-  const connectionOptions: ConnectionOptions = { maxReconnectAttempts: -1 };
-  if (credentialsContent) {
-    try {
-      const creds = textEncoder.encode(credentialsContent);
-      connectionOptions.authenticator = credsAuthenticator(creds);
-    } catch (error) {
-      console.error("Failed to process credentials:", error);
-      return null;
-    }
-  }
-
-  let lastError: unknown = null;
-  for (const server of servers) {
-    try {
-      // Candidates come from `URL.toString()`, so the scheme is already lower case.
-      const nc = await wsconnect({
-        ...connectionOptions,
-        servers: server,
-        tls: server.startsWith("ws:") ? null : undefined
-      });
-      const kvm = new Kvm(jetstream(nc, { checkAPI: false }));
-      return new NatsService(nc, kvm);
-    } catch (error) {
-      lastError = error;
-      console.error(`Failed to connect to NATS at ${server}:`, error);
-    }
-  }
-
-  console.error(
-    `Failed to connect to NATS. Tried endpoints: ${servers.join(", ")}.`,
-    lastError
-  );
-  return null;
+  const result = await connectWithReason(serverName, credentialsContent);
+  return result.ok ? result.service : null;
 }
 
 /**

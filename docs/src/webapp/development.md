@@ -24,7 +24,8 @@ on the network.
 | `src/routes/+page.svelte` | Connect page: server address and credentials |
 | `src/routes/labjacks/+page.svelte` | Device list: one card per LabJack configuration |
 | `src/routes/labjacks/plots/[asset_number]/+page.svelte` | Live plots and export for one configuration |
-| `src/lib/components/` | `DeviceSetup` and the plot page's `ScopePlot`, `ExportDialog` and `CameraView` |
+| `src/lib/components/` | `DeviceCard`, `DeviceSetup` and the plot page's `ScopePlot`, `ExportDialog` and `CameraView` |
+| `src/lib/device-live.ts` | A device card's live state and sparklines: subscriptions, freshness, min/max decimation |
 | `src/lib/nats.svelte.ts` | Connecting to NATS |
 | `src/lib/config-store.ts` | The login data, the connection the pages share, and reading and writing LabJack configurations in the key-value bucket |
 | `src/lib/subjects.ts` | Subject names, matching `rust-ljm/src/subjects.rs` |
@@ -33,7 +34,8 @@ on the network.
 | `src/lib/labjack-config.ts` | LabJack configuration types and filling in missing fields |
 | `src/lib/rate-limit.ts`, `src/lib/sensor-presets.ts` | The T7's scan rate limits per gain, and the sensor types' parameters and starting setups |
 | `src/lib/filter-settings.ts`, `src/lib/filters.ts` | Per-channel noise filter settings and the filter pipeline, matching `rust-ljm/src/filters.rs` |
-| `src/lib/plot/` | The live plot's data path, per-channel state, trigger logic, the shared acquisition (`scope.svelte.ts`), drawing helpers, the live feed (`live-feed.svelte.ts`), and the export form, job and file saving |
+| `src/lib/derive.ts` | Geophone response correction and deflection, a port of the accepted Python cleaning script |
+| `src/lib/plot/` | The live plot's data path, per-channel state, trigger logic, the shared acquisition and capture history (`scope.svelte.ts`), geophone quantities (`quantity.ts`), the settings in the URL (`url-state.ts`), drawing helpers, the live feed (`live-feed.svelte.ts`), and the export form, job and file saving |
 | `src/lib/exporter.ts` | The client side of the [export protocol](../reference/export-protocol.md) |
 | `src/lib/sampler/` | FlatBuffers code generated from `rust-ljm/src/data.fbs`; do not edit |
 

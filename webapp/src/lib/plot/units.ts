@@ -11,6 +11,7 @@
  */
 import { RAW_UNIT, resolveCalibrationUnit, type CalibrationSpec } from '../calibration';
 import { channelsOf, type ChannelFields } from '../labjack-config';
+import { geophoneResponse } from './quantity';
 
 /** Unit description of one channel, from {@link describeChannelUnit}. */
 export interface ChannelUnitInfo {
@@ -87,6 +88,8 @@ export interface PlotChannel {
     unit: string;
     /** Name of the CSS variable with the channel's colour, e.g. `--s0`. */
     colorVar: string;
+    /** `true` for a geophone: its velocity is response-corrected and can be shown as deflection. */
+    geophone: boolean;
 }
 
 /**
@@ -109,6 +112,7 @@ export function plotChannels(settings: ChannelFields): PlotChannel[] {
         channel: row.channel,
         name: channelName(row),
         unit: describeChannelUnit(row.calibration, row.unit).unit,
-        colorVar: `--s${index % 8}`
+        colorVar: `--s${index % 8}`,
+        geophone: geophoneResponse(row) !== null
     }));
 }

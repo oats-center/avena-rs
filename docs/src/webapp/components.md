@@ -16,9 +16,12 @@ seconds with the newest sample of any trace at the right edge; that edge is
 the sample's own time, not the browser clock, so a slow link does not leave a
 blank strip. A capture shows the window around a trigger with 0 at the
 trigger. Time ticks fall on round steps (1, 2 or 5 times a power of ten)
-counted from 0; the first and last label carry the unit. On a narrow plot the
-ticks move closer, down to what the labels need. Each value axis has four
-grid intervals, and its top label carries the channel's unit.
+counted from 0; the first and last label carry the unit. The number of ticks
+follows the width of the plot: ticks are taken away until the labels fit, the
+end labels with their unit included, and on a narrow plot where only the two
+ends would show they move closer, down to what the labels need. Each value
+axis has a grid line and a label on round steps inside its range, more of
+them the taller the row; the top label carries the channel's unit.
 
 Drawing is batched to one redraw per animation frame. Each trace is cut to the
 window by binary search and reduced to one minimum and one maximum per pixel
@@ -26,24 +29,35 @@ column. At 10 kHz a 30-second window holds 300,000 samples per channel for a
 plot a thousand pixels wide, so drawing every sample would be slow, and
 keeping the minimum and maximum (rather than averaging) means a one-sample
 spike is still visible. The line breaks wherever a sample is missing or the
-stream has a gap. With autoscale, the value axis snaps to round 1, 2 or 5
-steps, and for live data it only widens, so the scale does not jump with
-every frame.
+stream has a gap. With autoscale, the value axis fits the data in view with a
+tenth of its span to spare above and below. For live data it widens at once
+when the signal grows and narrows only when the signal needs less than 70 % of
+it, so the scale does not move with every frame; a capture is fitted as it
+is.
 
 Moving the pointer over the plot draws a line through all rows and a dot on
 each trace, and shows the time and each channel's value. In a trigger mode the
 level is a dashed line on the source channel's axis with a tag at the right
 edge, and the trigger position is a vertical line with a `T` tag. Both tags can
 be dragged; the toolbar's number inputs show the same values and stay the way
-to set them from the keyboard.
+to set them from the keyboard. The level tag is written with the axis's own
+formatter, to the step it can be dragged by.
+
+With `cursors` on, two vertical lines with handles `1` and `2` can be dragged
+along the time axis. A line under the plot reads the time between them and
+the frequency that time is the period of, such as `Δt 12.4 ms · 80.6 Hz`, and
+for each trace the change in value from the left cursor to the right one. The
+cursors keep their place on the axis, so on a capture they stay on the same
+samples while live traces move under them.
 
 | Prop | Type | Meaning |
 |---|---|---|
 | `series` | `PlotSeries[]` | The traces: channel, name, unit, colour variable (`--s0` to `--s7`), samples, and manual Y limits or `null` for autoscale. In overlay the first trace's limits apply. |
 | `axis` | `PlotAxis` | `{ kind: 'live', windowSec }` or `{ kind: 'capture', triggerTime, preWindowSec, postWindowSec }` |
 | `stacked` | `boolean` | One row per trace instead of one shared value axis |
-| `trigger` | `{ channel, level, position } \| null` | Trigger marks to draw; `null` in Run |
-| `resetKey` | any | A change lets the live autoscale shrink again |
+| `trigger` | `{ channel, level, position } \| null` | Trigger marks to draw; `null` in Run. A `level` of `null` leaves out the level line |
+| `cursors` | `boolean` | Show the two time cursors and their readout |
+| `resetKey` | any | A change makes the live autoscale fit afresh |
 | `onlevel` | `(level) => void` | Called while the level tag is dragged |
 | `onposition` | `(percent) => void` | Called while the `T` tag is dragged, 0 to 95 |
 

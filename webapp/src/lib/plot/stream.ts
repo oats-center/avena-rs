@@ -21,7 +21,8 @@
  *   that jumps backward (clock step, new run) resets the buffer instead of mixing two
  *   timelines.
  * - {@link drainChannelQueue} runs the above for every queued message of one channel,
- *   in order, and appends to the channel's buffer.
+ *   in order, and appends to the channel's buffer. A geophone channel's points pass
+ *   through its response correction on the way (see `quantity.ts`).
  *
  * Pure TypeScript with no Svelte or NATS dependency, so it is unit tested directly.
  *
@@ -30,6 +31,7 @@
 import { applyCalibration, type CalibrationSpec } from '../calibration';
 import type { ScanData } from '../flatbuffer-parser';
 import type { LiveChannelFilter } from './live-filter';
+import type { LiveResponseCorrection } from './quantity';
 
 /** One sample as stored in the live buffers and passed to `RealTimePlot`. */
 export interface DataPoint {
@@ -427,6 +429,9 @@ export function createLiveChannel(): LiveChannel {
  *   all of them.
  * @param filter - The channel's noise filters, or `null`. Points then reach the buffer
  *   through it, a few samples late (see `live-filter.ts`).
+ * @param correction - The channel's geophone response correction, or `null`. It
+ *   changes the points in place after the filters, before they reach the buffer and
+ *   `onChunk` (see `quantity.ts`).
  * @returns Number of messages taken from the queue.
  */
 export function drainChannelQueue(
@@ -438,7 +443,8 @@ export function drainChannelQueue(
     maxPoints: number,
     onChunk?: (chunkStartIndex: number, reset: boolean, chunk: DataPoint[]) => void,
     maxMessages: number = Number.POSITIVE_INFINITY,
-    filter: LiveChannelFilter | null = null
+    filter: LiveChannelFilter | null = null,
+    correction: LiveResponseCorrection | null = null
 ): number {
     const messages = queue.drain(channel, maxMessages);
     for (const message of messages) {
@@ -462,6 +468,7 @@ export function drainChannelQueue(
         if (result.reset) {
             live.buffer.length = 0;
             live.stats.resets++;
+            correction?.reset();
         }
         if (result.gap) live.stats.gaps++;
 
@@ -477,6 +484,7 @@ export function drainChannelQueue(
             live.resetPending = false;
         }
 
+        correction?.apply(points, Number(scan.sampleIntervalNs) / 1_000_000, filter?.showFiltered ?? false);
         appendToBuffer(live.buffer, points, maxPoints);
         const chunkStartIndex = Math.max(0, live.buffer.length - points.length);
         onChunk?.(chunkStartIndex, reset, points);

@@ -1,14 +1,14 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import { goto } from "$app/navigation";
-    import { readSession, sharedConnection, writeSession } from "$lib/config-store";
+    import { openSharedConnection, readSession, writeSession } from "$lib/config-store";
 
     /** localStorage item holding the last server URL that connected. */
     const SERVER_ITEM = "avena.server";
 
     /**
      * WebSocket URL of central NATS as typed by the user. A bare host is accepted too
-     * (see `connect` in `$lib/nats.svelte`).
+     * (see `connectWithReason` in `$lib/nats.svelte`).
      */
     let serverName = $state("ws://nats1.oats:8080");
     /** File chosen in the credentials input, kept to show its name. */
@@ -37,10 +37,11 @@
     /**
      * Connects with the server URL and credentials, then moves on to `/labjacks`.
      *
-     * Opens the session's shared connection (`sharedConnection`), which the other pages
-     * then use instead of connecting again. On success it stores the login data with
-     * `writeSession` and the server URL in localStorage, then navigates. On failure it
-     * sets `alert`. Errors are caught, so the returned promise does not reject.
+     * Opens the session's shared connection (`openSharedConnection`), which the other
+     * pages then use instead of connecting again. On success it stores the login data
+     * with `writeSession` and the server URL in localStorage, then navigates. On failure
+     * it sets `alert` to the reason (see `ConnectFailure` in `$lib/nats.svelte`); the raw
+     * error is in the console. Errors are caught, so the returned promise does not reject.
      *
      * The credentials file is read from the input here, at submit time, so a file chosen
      * before the page finished loading is still used. Only one attempt runs at a time; a
@@ -77,15 +78,16 @@
         loading = true;
         try {
             const session = { server: serverName, creds };
-            if (await sharedConnection(session)) {
+            const result = await openSharedConnection(session);
+            if (result.ok) {
                 writeSession(session);
                 localStorage.setItem(SERVER_ITEM, serverName);
                 await openDevices();
             } else {
-                alert = "Connection failed. Check the server URL and the credentials file.";
+                alert = result.message;
             }
         } catch (error) {
-            alert = "Connection failed. Check the server URL and the credentials file.";
+            alert = "Connection failed";
             console.error("Error Initializing NATS Connection:", error);
         } finally {
             loading = false;
@@ -101,9 +103,13 @@ Login page at `/`. It takes no URL parameters.
 The user enters the WebSocket URL of central NATS and picks a `.creds` file. The URL
 starts as the last one that connected from this browser (localStorage item
 `avena.server`), else `ws://nats1.oats:8080`. On submit the page opens the session's
-shared connection (`sharedConnection` in `$lib/config-store`), which the other pages
+shared connection (`openSharedConnection` in `$lib/config-store`), which the other pages
 reuse, and stores the login data with `writeSession` (sessionStorage, this tab only), so
 a page reload can connect again. The credentials are never written to localStorage.
+
+A failed attempt shows one line under the button saying why: the server cannot be
+reached, it rejected the credentials, the file is not a NATS credentials file, an https
+page was given a `ws://` URL, or else the server's own message.
 
 It then navigates to `/labjacks`. A tab that already holds login data goes there at
 once; log out there to connect to another server. The page subscribes to no subjects
@@ -138,6 +144,6 @@ and reads or writes no KV keys.
             </label>
         </div>
         <button id="connect" type="submit" class="btn-main mt-2 text-[15px]" disabled={loading} aria-busy={loading}>Connect</button>
-        {#if alert}<p class="text-sm text-error" role="alert">{alert}</p>{/if}
+        {#if alert}<p id="login-error" class="break-words text-sm text-error" role="alert">{alert}</p>{/if}
     </form>
 </div>
