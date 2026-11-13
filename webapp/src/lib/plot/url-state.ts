@@ -47,7 +47,7 @@ export interface PlotUrlLimits {
     enabled: readonly number[];
     /** Most channels plotted at once. */
     maxChannels: number;
-    /** Configured scan rate, which decides the windows on offer. */
+    /** Sample rate of the plotted data (`viewRateHz` of the configured rate), which decides the windows on offer. */
     scanRateHz: number;
 }
 

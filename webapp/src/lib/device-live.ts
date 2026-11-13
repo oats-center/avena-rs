@@ -2,7 +2,8 @@
  * Whether a LabJack's data is flowing, and a few seconds of it, for a device card.
  *
  * A card subscribes (core NATS, on the session's shared connection) to the device's
- * live subjects, the FlatBuffer `Scan` messages the streamer publishes per channel.
+ * live subjects, the FlatBuffer `Scan` messages the streamer publishes per channel, or
+ * above 2000 Hz to its view subjects, a decimated copy (see `view-stream.ts`).
  * From their arrival it derives a {@link LiveState}; from their samples it keeps a
  * min/max-decimated trace per channel ({@link SparkTrace}) for a sparkline.
  *
@@ -13,8 +14,12 @@
  *   enabled channels and draws them.
  * - Any other device (and one whose acquisition is off) draws nothing and only probes:
  *   every {@link PROBE_INTERVAL_MS} it subscribes to its first channel for one message
- *   (`max: 1`, so the server stops after that message). Six channels at 10 kHz, 480 kB/s
- *   in full, cost a probe a few kB/s.
+ *   (`max: 1`, so the server stops after that message).
+ *
+ * A device's cost is counted at the rate it is received at: six channels at 10 kHz are
+ * 12 kS/s of view data and fit. Only when the streamer turns out to publish no view
+ * stream ({@link DeviceWatch} reports it) does the device count at its full rate,
+ * 60 kS/s, and get a probe, which costs a few kB/s.
  *
  * @module
  */
@@ -22,7 +27,8 @@ import type { NatsConnection, Subscription } from "@nats-io/nats-core";
 import { applyCalibration, type CalibrationSpec } from "./calibration";
 import { FlatBufferParser } from "./flatbuffer-parser";
 import { channelsOf, type LabJackConfig, type SensorSettings } from "./labjack-config";
-import { liveLabJackChannelSubject } from "./subjects";
+import { liveLabJackChannelSubject, viewLabJackChannelSubject } from "./subjects";
+import { ViewWatchdog, viewDecimation, viewRateHz } from "./view-stream";
 
 /** Shortest time without a message after which a device counts as silent, in ms. */
 export const LIVE_STALE_MS = 5000;
@@ -33,7 +39,7 @@ export const SPARK_BUCKETS = 60;
 /** Most channels a card subscribes to and draws. */
 export const SPARK_MAX_CHANNELS = 6;
 /**
- * Samples per second (scan rate × subscribed channels) all sparklines of one page may
+ * Samples per second (received rate × subscribed channels) all sparklines of one page may
  * receive together: 20 kS/s, for example one device with 6 channels at 2 kHz plus one
  * with 4 channels at 2 kHz. About 160 kB/s of samples.
  */
@@ -56,7 +62,9 @@ export type LiveState = "pending" | "recording" | "no-data" | "stopped";
 /**
  * Time without a message after which a device counts as silent.
  *
- * @param sensor - The device's rate and scans per read (samples per message).
+ * @param sensor - The device's configured rate and scans per read (samples per
+ *   message). A view message covers the same time as a live one, so the configured
+ *   values give the message period of either stream.
  * @returns {@link LIVE_STALE_MS}, or 2.5 message periods when messages are that slow
  *   (10 scans per read at 1 Hz is one message every 10 s), in ms.
  */
@@ -95,10 +103,15 @@ export function liveState(
  * Samples per second a device's sparklines would receive.
  *
  * @param sensor - The device's rate and enabled channels.
- * @returns Scan rate × enabled channels, counting at most {@link SPARK_MAX_CHANNELS}.
+ * @param fullRate - `true` for a device whose streamer publishes no view stream, which
+ *   is received at the configured rate whatever that is.
+ * @returns Received rate × enabled channels, counting at most {@link SPARK_MAX_CHANNELS}.
+ *   The received rate is `viewRateHz` of the scan rate: the scan rate itself up to
+ *   2000 Hz, the view rate above.
  */
-export function sparkCost(sensor: Pick<SensorSettings, "scan_rate_hz" | "channels_enabled">): number {
-    return sensor.scan_rate_hz * Math.min(sensor.channels_enabled.length, SPARK_MAX_CHANNELS);
+export function sparkCost(sensor: Pick<SensorSettings, "scan_rate_hz" | "channels_enabled">, fullRate: boolean = false): number {
+    const rate = fullRate ? sensor.scan_rate_hz : viewRateHz(sensor.scan_rate_hz);
+    return rate * Math.min(sensor.channels_enabled.length, SPARK_MAX_CHANNELS);
 }
 
 /**
@@ -111,15 +124,18 @@ export function sparkCost(sensor: Pick<SensorSettings, "scan_rate_hz" | "channel
  *
  * @param sensors - `sensor_settings` of the devices, in card order.
  * @param budget - Samples per second for all of them together.
+ * @param fullRate - Per device, `true` when it has no view stream (see
+ *   {@link sparkCost}). Default: none.
  * @returns One flag per device: `true` for sparklines, `false` for a probe only.
  */
 export function planSparklines(
     sensors: Pick<SensorSettings, "scan_rate_hz" | "channels_enabled" | "labjack_on_off">[],
-    budget: number = SPARK_BUDGET_SAMPLES_PER_SEC
+    budget: number = SPARK_BUDGET_SAMPLES_PER_SEC,
+    fullRate: readonly boolean[] = []
 ): boolean[] {
     let left = budget;
-    return sensors.map((sensor) => {
-        const cost = sparkCost(sensor);
+    return sensors.map((sensor, index) => {
+        const cost = sparkCost(sensor, fullRate[index] ?? false);
         if (!sensor.labjack_on_off || !(cost > 0) || cost > left) return false;
         left -= cost;
         return true;
@@ -310,6 +326,13 @@ export interface SparkRow {
  * {@link DeviceWatch.tick} probes the first enabled channel for one message at a time.
  * Either way {@link DeviceWatch.lastMessageAt} is when the newest message arrived.
  *
+ * Sparklines of a device above 2000 Hz come from its view subjects
+ * ({@link DeviceWatch.source}). A streamer older than the view stream publishes none:
+ * the watch also takes one message from a live subject, and if live data has arrived
+ * for 3 s without any view message (`ViewWatchdog`) it calls `onNoView`, once. The
+ * owner then makes a new watch with `fullRate`, after planning the page's budget again
+ * with the device at its full rate. Probes always use the live subject.
+ *
  * The connection is the session's shared one and is never closed here.
  */
 export class DeviceWatch {
@@ -326,6 +349,12 @@ export class DeviceWatch {
     private probedAt = -Infinity;
     private readonly probeSubject: string | null;
     private closed = false;
+    /** Which subjects the sparklines come from. */
+    readonly source: "view" | "live";
+    /** Set while view subjects are subscribed and `onNoView` has not been called. */
+    private watchdog: ViewWatchdog | null = null;
+    private readonly onNoView?: () => void;
+    private readonly name: string;
 
     /**
      * @param connection - Where to subscribe.
@@ -333,14 +362,22 @@ export class DeviceWatch {
      * @param sparklines - `true` to receive and keep the channels' samples, `false`
      *   to probe only (see {@link planSparklines}).
      * @param now - Clock, ms. Default: `Date.now`.
+     * @param options - `fullRate`: use the live subjects even above 2000 Hz, for a
+     *   device known to have no view stream. `onNoView`: called once from
+     *   {@link DeviceWatch.tick} when that turns out to be the case.
      */
     constructor(
         private readonly connection: Pick<NatsConnection, "subscribe">,
         config: LabJackConfig,
         readonly sparklines: boolean,
-        private readonly now: () => number = Date.now
+        private readonly now: () => number = Date.now,
+        options: { fullRate?: boolean; onNoView?: () => void } = {}
     ) {
         this.since = now();
+        this.name = config.labjack_name;
+        this.onNoView = options.onNoView;
+        const view = !options.fullRate && viewDecimation(config.sensor_settings.scan_rate_hz) > 1;
+        this.source = view ? "view" : "live";
         const channels = channelsOf(config.sensor_settings);
         this.rowsInfo = (sparklines ? channels.slice(0, SPARK_MAX_CHANNELS) : []).map((row, index) => ({
             channel: row.channel,
@@ -354,11 +391,16 @@ export class DeviceWatch {
             const trace = new SparkTrace();
             this.traces.set(row.channel, trace);
             const convert = (raw: number) => applyCalibration(row.calibration, raw);
-            this.subscribe(liveLabJackChannelSubject(config, row.channel), undefined, (payload) => {
+            this.subscribe((view ? viewLabJackChannelSubject : liveLabJackChannelSubject)(config, row.channel), undefined, (payload) => {
+                if (view) this.watchdog?.sawView();
                 const scan = this.parser.parse(payload);
                 if (!scan) return;
                 trace.add(Number(scan.firstSampleUnixNs) / 1e6, Number(scan.sampleIntervalNs) / 1e6, scan.values, convert);
             });
+        }
+        if (view && this.rowsInfo.length > 0) {
+            this.watchdog = new ViewWatchdog();
+            this.subscribe(liveLabJackChannelSubject(config, this.rowsInfo[0].channel), 1, () => this.watchdog?.sawLive(this.now()));
         }
     }
 
@@ -386,10 +428,17 @@ export class DeviceWatch {
     /**
      * Starts the next probe when one is due: no probe is waiting for its message and
      * {@link PROBE_INTERVAL_MS} have passed since the last one started. Does nothing
-     * for a watch with sparklines. Call it on every refresh.
+     * for a watch with sparklines, except to report a missing view stream (see the
+     * class). Call it on every refresh.
      */
     tick(): void {
-        if (this.closed || !this.probeSubject || this.probe) return;
+        if (this.closed) return;
+        if (this.watchdog?.expired(this.now())) {
+            this.watchdog = null;
+            console.warn(`No view stream from ${this.name}; its sparklines need the full-rate live subjects.`);
+            this.onNoView?.();
+        }
+        if (!this.probeSubject || this.probe) return;
         const now = this.now();
         if (now - this.probedAt < PROBE_INTERVAL_MS) return;
         this.probedAt = now;

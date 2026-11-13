@@ -10,15 +10,20 @@
  * (`Scope`) and, at most about 30 times a second, copies the buffers or the capture
  * into the reactive state the plot draws.
  *
+ * Above 2000 Hz the feed subscribes to the channels' view subjects, a decimated copy
+ * (see `../view-stream.ts`), not the live ones. {@link LiveFeed.liveRateHz} is the
+ * sample rate of what it receives and the one rate everything on the live path uses.
+ *
  * @module
  */
-import type { QueuedIterator, Status, Subscription } from '@nats-io/nats-core';
+import type { Msg, QueuedIterator, Status, Subscription } from '@nats-io/nats-core';
 import { normalizeCalibration, type CalibrationSpec } from '../calibration';
 import { FlatBufferParser } from '../flatbuffer-parser';
 import { channelsOf, type LabJackConfig } from '../labjack-config';
 import type { NatsService } from '../nats.svelte';
-import { liveLabJackChannelSubject } from '../subjects';
-import { defaultWindowSec, requiredBufferPoints, snapshotKeepMs } from './channel';
+import { liveLabJackChannelSubject, viewLabJackChannelSubject } from '../subjects';
+import { ViewWatchdog, viewDecimation, viewRateHz, type LiveSource, type LiveSourceReason } from '../view-stream';
+import { WINDOW_PRESETS_SEC, defaultWindowSec, requiredBufferPoints, snapshotKeepMs, windowSupported } from './channel';
 import { ChannelView } from './channel-view.svelte';
 import { LagTracker, nextConnectionState, type LiveConnectionState } from './connection';
 import { latestFinitePoint } from './render';
@@ -48,6 +53,12 @@ const SNAPSHOT_POINTS_PER_MS = 20_000;
  * counted, and appear as a gap in the plot.
  */
 const MAX_QUEUED_MESSAGES_PER_CHANNEL = 5000;
+/**
+ * Largest relative difference between the rate of a message and
+ * {@link LiveFeed.liveRateHz} that is left alone: a device's actual rate is within a
+ * fraction of a percent of the configured one.
+ */
+const RATE_TOLERANCE = 0.01;
 
 /** Live subscriptions, decoding and connection state for one config. */
 export class LiveFeed {
@@ -61,6 +72,13 @@ export class LiveFeed {
     #connection = $state<LiveConnectionState>('connecting');
     #lostReason = $state('');
     #lagMs = $state(0);
+    #source = $state<LiveSource>('live');
+    #sourceReason = $state<LiveSourceReason>('rate');
+    #liveRateHz = $state(0);
+    /** Decides when to give up on the view subjects; replaced when nothing is subscribed. */
+    private watchdog = new ViewWatchdog();
+    /** One-message subscription on a live subject while the view stream is unproven. */
+    private sentinel: Subscription | null = null;
     private lag = new LagTracker();
     /** One subscription per selected channel. */
     private subscriptions = new Map<number, Subscription>();
@@ -102,6 +120,8 @@ export class LiveFeed {
     ) {
         const settings = config.sensor_settings;
         this.views = new Map();
+        this.#source = viewDecimation(settings.scan_rate_hz) > 1 ? 'view' : 'live';
+        this.#liveRateHz = viewRateHz(settings.scan_rate_hz);
         const rows = new Map(channelsOf(settings).map((row) => [row.channel, row]));
         for (const channel of settings.channels_enabled) {
             const calibration = normalizeCalibration(settings.calibrations?.[String(channel)]);
@@ -109,13 +129,13 @@ export class LiveFeed {
             let view = previous?.views.get(channel);
             if (!view) {
                 view = new ChannelView(channel);
-                view.configureFilter(settings.filters?.[String(channel)], calibration, settings.scan_rate_hz);
+                view.configureFilter(settings.filters?.[String(channel)], calibration, this.#liveRateHz);
                 const row = rows.get(channel);
                 if (row) view.configureCorrection(row.format, row.calibration);
             }
             this.views.set(channel, view);
         }
-        this.scope = previous?.scope ?? new Scope(this.views, defaultWindowSec(settings.scan_rate_hz));
+        this.scope = previous?.scope ?? new Scope(this.views, defaultWindowSec(this.#liveRateHz));
         this.scope.attach(this.views);
 
         // Typed as a plain async iterable, but the client returns a queued iterator;
@@ -150,12 +170,46 @@ export class LiveFeed {
     }
 
     /**
+     * Which stream the feed subscribes to: `view` when the configured scan rate is
+     * above 2000 Hz, until {@link LiveFeed.sourceReason} says otherwise; else `live`.
+     */
+    get source(): LiveSource {
+        return this.#source;
+    }
+
+    /**
+     * Why: `rate`, or `no-view-data` after the feed went back to the live subjects
+     * because the streamer published live data but no view data for 3 s (a streamer
+     * without the view stream).
+     */
+    get sourceReason(): LiveSourceReason {
+        return this.#sourceReason;
+    }
+
+    /**
+     * Sample rate of the data the feed receives, Hz: the one rate of the live path
+     * (buffer length, windows on offer, redraw pacing, whether filters run).
+     *
+     * It starts as the configured rate, or the view rate (`viewRateHz`) while
+     * {@link LiveFeed.source} is `view`, and becomes the configured rate when the feed
+     * falls back to the live subjects. Every decoded message is checked against it:
+     * a message whose sample interval gives a rate more than 1 % away replaces it
+     * (logged), so a streamer with another decimation cannot leave it wrong. The noise
+     * filters, response correction, gap detection and deflection take the rate from
+     * each message's own interval and times, never from here.
+     */
+    get liveRateHz(): number {
+        return this.#liveRateHz;
+    }
+
+    /**
      * Makes the subscriptions match the channels to plot, so only those are received.
      *
      * A channel that is new in `channels` is subscribed on its live subject
      * (`liveLabJackChannelSubject`: `avenars.<site>.<box>.<source>.live.chNN`, or
-     * `<root>.<asset>.data.chNN` for legacy configs); one no longer in it is
-     * unsubscribed. Either way its buffer, stream state, counters and queued messages
+     * `<root>.<asset>.data.chNN` for legacy configs) or, while {@link LiveFeed.source}
+     * is `view`, on its view subject (`viewLabJackChannelSubject`, the same with
+     * `view`); one no longer in it is unsubscribed. Either way its buffer, stream state, counters and queued messages
      * are dropped, so a channel selected again starts a fresh trace. The scope is told
      * the new selection (see `Scope.setShown`).
      *
@@ -179,6 +233,7 @@ export class LiveFeed {
             this.subscribe(channel);
         }
         this.scope.setShown(Array.from(this.views.keys()).filter((channel) => this.subscriptions.has(channel)));
+        this.watchView();
         if (this.#connection === 'connecting') this.#connection = 'connected';
         this.dirty = true;
     }
@@ -198,14 +253,117 @@ export class LiveFeed {
      * selected again), so an old loop never feeds the channel's fresh stream.
      */
     private subscribe(channel: number): void {
-        const subscription = this.service.connection.subscribe(liveLabJackChannelSubject(this.config, channel));
+        const view = this.#source === 'view';
+        const subject = (view ? viewLabJackChannelSubject : liveLabJackChannelSubject)(this.config, channel);
+        const subscription = this.service.connection.subscribe(subject);
         this.subscriptions.set(channel, subscription);
         (async () => {
             for await (const msg of subscription) {
                 if (this.subscriptions.get(channel) !== subscription) break;
+                if (view) this.watchdog.sawView();
                 this.queue.push(channel, { payload: msg.data, receivedAt: Date.now() });
             }
         })().catch((err) => console.error(`Live subscription of channel ${channel} ended with an error:`, err));
+    }
+
+    /**
+     * Keeps the check for a missing view stream going while view subjects are
+     * subscribed and none has delivered yet: one message is taken from the live
+     * subject of a plotted channel, as proof that the streamer publishes (see
+     * `ViewWatchdog`). With nothing subscribed the check starts over.
+     */
+    private watchView(): void {
+        const needed = this.#source === 'view' && !this.watchdog.viewSeen && this.subscriptions.size > 0;
+        if (!needed) {
+            this.stopSentinel();
+            if (this.subscriptions.size === 0) this.watchdog = new ViewWatchdog();
+            return;
+        }
+        if (this.sentinel) return;
+        const [channel] = this.subscriptions.keys();
+        const watchdog = this.watchdog;
+        this.sentinel = this.service.connection.subscribe(liveLabJackChannelSubject(this.config, channel), {
+            max: 1,
+            callback: (err: Error | null, _msg: Msg) => {
+                if (!err) watchdog.sawLive(Date.now());
+            }
+        });
+    }
+
+    private stopSentinel(): void {
+        try {
+            this.sentinel?.unsubscribe();
+        } catch (err) {
+            console.error('Error unsubscribing:', err);
+        }
+        this.sentinel = null;
+    }
+
+    /**
+     * Goes back to the live subjects, once, when the streamer turns out to publish no
+     * view stream: live data has arrived for 3 s of connected time and no view message
+     * on any plotted channel. Every plotted channel starts a fresh trace at the full
+     * rate.
+     */
+    private checkSource(): void {
+        if (this.#source !== 'view') return;
+        if (this.watchdog.viewSeen) return this.stopSentinel();
+        if (!this.watchdog.expired(Date.now(), this.#connection === 'connected')) return;
+        console.warn(
+            `No view stream from ${this.config.labjack_name} at ${this.config.sensor_settings.scan_rate_hz} Hz; plotting the full-rate live subjects.`
+        );
+        this.stopSentinel();
+        this.#source = 'live';
+        this.#sourceReason = 'no-view-data';
+        const channels = Array.from(this.subscriptions.keys());
+        for (const subscription of this.subscriptions.values()) {
+            try {
+                subscription.unsubscribe();
+            } catch (err) {
+                console.error('Error unsubscribing:', err);
+            }
+        }
+        this.subscriptions.clear();
+        this.setLiveRate(this.config.sensor_settings.scan_rate_hz);
+        for (const channel of channels) {
+            this.restart(channel);
+            this.subscribe(channel);
+        }
+        this.lag.reset();
+    }
+
+    /**
+     * Makes `rateHz` the rate of the live path: whether each channel's filters run is
+     * decided again, and a time window the buffer cannot hold at that rate is replaced
+     * by the longest one it can.
+     */
+    private setLiveRate(rateHz: number): void {
+        this.#liveRateHz = rateHz;
+        const settings = this.config.sensor_settings;
+        for (const [channel, view] of this.views) {
+            view.configureFilter(settings.filters?.[String(channel)], this.calibrations.get(channel)!, rateHz);
+        }
+        if (!windowSupported(rateHz, this.scope.windowSec)) {
+            const fitting = WINDOW_PRESETS_SEC.filter((seconds) => windowSupported(rateHz, seconds));
+            this.scope.setWindow(fitting.length > 0 ? fitting[fitting.length - 1] : WINDOW_PRESETS_SEC[0]);
+        }
+        this.dirty = true;
+    }
+
+    /**
+     * Decodes one payload and checks its sample rate (`1e9 / sampleIntervalNs`, the
+     * rate the filters use) against {@link LiveFeed.liveRateHz}.
+     */
+    private decode(payload: ArrayBuffer | Uint8Array) {
+        const scan = this.parser.parse(payload);
+        if (scan && scan.sampleIntervalNs > 0n) {
+            const rateHz = 1e9 / Number(scan.sampleIntervalNs);
+            if (Math.abs(rateHz - this.#liveRateHz) > RATE_TOLERANCE * this.#liveRateHz) {
+                console.warn(`Live data of ${this.config.labjack_name} is at ${rateHz} Hz, not the expected ${this.#liveRateHz} Hz.`);
+                this.setLiveRate(rateHz);
+            }
+        }
+        return scan;
     }
 
     /** Asks for new snapshots on the next {@link LiveFeed.pump}, after a setting that alters the plot changed. */
@@ -236,6 +394,9 @@ export class LiveFeed {
     /**
      * One pass of the decode and redraw loop.
      *
+     * First, a feed on view subjects whose streamer publishes no view stream goes back
+     * to the live subjects (see {@link LiveFeed.sourceReason}).
+     *
      * Channels take turns decoding {@link DECODE_BATCH_MESSAGES} queued messages each,
      * in arrival order, until the queues are empty or `budgetMs` has passed (at least
      * one turn always runs). Messages not decoded stay queued, in order, for the next
@@ -255,13 +416,13 @@ export class LiveFeed {
      * @param budgetMs - Decoding time allowed, in ms.
      */
     pump(budgetMs: number): void {
+        this.checkSource();
         this.resizeBuffers();
         const deadline = performance.now() + budgetMs;
         while (this.decodeTurn() && performance.now() < deadline);
         const now = performance.now();
         this.scope.settle(now);
-        const settings = this.config.sensor_settings;
-        const points = settings.scan_rate_hz * this.scope.windowSec * this.subscriptions.size;
+        const points = this.#liveRateHz * this.scope.windowSec * this.subscriptions.size;
         if (now - this.lastFlushAt < Math.max(MIN_SNAPSHOT_INTERVAL_MS, points / SNAPSHOT_POINTS_PER_MS)) return;
         this.measureLag();
         const published = this.scope.publish();
@@ -288,11 +449,12 @@ export class LiveFeed {
 
     /**
      * Sets the buffer length to what the time window needs (see
-     * `requiredBufferPoints`) and, when it changed, drops the oldest points beyond it.
+     * `requiredBufferPoints`, at {@link LiveFeed.liveRateHz}; the configured scans per
+     * read, an upper bound for a view message, is the headroom) and, when it changed, drops the oldest points beyond it.
      */
     private resizeBuffers(): void {
         const settings = this.config.sensor_settings;
-        const maxPoints = requiredBufferPoints(settings.scan_rate_hz, settings.scans_per_read, this.scope.windowSec);
+        const maxPoints = requiredBufferPoints(this.#liveRateHz, settings.scans_per_read, this.scope.windowSec);
         if (maxPoints === this.maxPoints) return;
         this.maxPoints = maxPoints;
         for (const view of this.views.values()) {
@@ -316,7 +478,7 @@ export class LiveFeed {
                 this.queue,
                 channel,
                 view.live,
-                (payload) => this.parser.parse(payload),
+                (payload) => this.decode(payload),
                 this.calibrations.get(channel)!,
                 this.maxPoints,
                 (chunkStartIndex, reset, chunk) => this.scope.onChunk(channel, chunkStartIndex, reset, chunk),
@@ -337,6 +499,7 @@ export class LiveFeed {
     close(): void {
         this.closed = true;
         this.stopWatching();
+        this.stopSentinel();
         for (const subscription of this.subscriptions.values()) {
             try {
                 subscription.unsubscribe();

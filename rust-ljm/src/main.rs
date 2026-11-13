@@ -93,6 +93,7 @@ mod labjack;
 mod ljm_mode;
 mod nats_config;
 mod subjects;
+mod view;
 mod sample_data_generated {
     #![allow(dead_code, unused_imports)]
     include!("data_generated.rs");
@@ -1465,6 +1466,146 @@ fn derive_sample_interval_ns(actual_rate: f64) -> Result<u64, LJMError> {
     Ok(interval as u64)
 }
 
+/// View-publish failures between two log lines about them.
+const VIEW_PUBLISH_LOG_EVERY: u64 = 1000;
+
+/// The decimated view stream of one sampling run (see [`view`]).
+///
+/// Built when a run starts and its actual scan rate is known, and dropped with
+/// the run, so a restart or configuration change starts from fresh filters and
+/// from view sequence 0.
+struct ViewStream {
+    /// View subject of each channel, in scan-list order.
+    subjects: Vec<async_nats::Subject>,
+    /// One filter state per channel, in scan-list order.
+    decimators: Vec<view::Decimator>,
+    /// Timestamps of the view samples, shared by all channels.
+    timeline: view::ViewTimeline,
+    /// View samples completed by the current batch; filled once per batch.
+    segments: Vec<view::ViewSegment>,
+    /// Reused buffer for one channel's view samples of the current batch.
+    values: Vec<f64>,
+    /// Time between view samples, in nanoseconds.
+    sample_interval_ns: u64,
+    /// View sample rate in Hz: the actual scan rate divided by the factor.
+    rate_hz: f64,
+    /// Sequence number of the next view message. Like the live sequence it
+    /// starts at 0 for each run and is shared by all channels.
+    sequence: u64,
+    /// View messages that could not be published in this run.
+    publish_failures: u64,
+}
+
+impl ViewStream {
+    /// Builds the view stream for a run, or `None` when the scan rate is at or
+    /// below [`view::VIEW_MAX_HZ`]. Logs one line saying which.
+    fn for_run(
+        run_id: usize,
+        cfg: &SampleConfig,
+        actual_rate: f64,
+        sample_interval_ns: u64,
+    ) -> Option<Self> {
+        let Some(factor) = view::decimation_factor(actual_rate) else {
+            println!(
+                "[run #{run_id}] View stream: off (rate <= {} Hz)",
+                view::VIEW_MAX_HZ
+            );
+            return None;
+        };
+        let filter = view::ViewFilter::design(factor);
+        let rate_hz = actual_rate / factor as f64;
+        println!(
+            "[run #{run_id}] View stream: {} Hz (1/{}), {} taps (Kaiser beta {:.2}, delay {:.1} ms, compensated)",
+            rate_hz,
+            factor,
+            filter.taps.len(),
+            filter.beta,
+            filter.group_delay_samples() as f64 * sample_interval_ns as f64 / 1e6
+        );
+        let subjects = cfg
+            .channels
+            .iter()
+            .map(|ch| {
+                subjects::view_labjack_channel_subject(
+                    &cfg.nats_subject,
+                    cfg.asset_number,
+                    *ch,
+                    cfg.site_id.as_deref(),
+                    cfg.box_id.as_deref(),
+                    Some(&cfg.labjack_name),
+                    cfg.source_type.as_deref(),
+                    cfg.source_id.as_deref(),
+                )
+                .into()
+            })
+            .collect();
+        let timeline = view::ViewTimeline::new(&filter, sample_interval_ns);
+        Some(Self {
+            subjects,
+            decimators: cfg
+                .channels
+                .iter()
+                .map(|_| view::Decimator::new(&filter))
+                .collect(),
+            sample_interval_ns: timeline.output_interval_ns(),
+            timeline,
+            segments: Vec::new(),
+            values: Vec::new(),
+            rate_hz,
+            sequence: 0,
+            publish_failures: 0,
+        })
+    }
+
+    /// Filters one channel's samples of the current batch and publishes the view
+    /// samples they complete, with core NATS (not JetStream).
+    ///
+    /// [`view::ViewTimeline::push_batch`] must have been called for the batch
+    /// first. A failed publish is counted and logged for the first failure and
+    /// then every [`VIEW_PUBLISH_LOG_EVERY`] failures; it is never returned.
+    async fn publish_channel(
+        &mut self,
+        run_id: usize,
+        client: &async_nats::Client,
+        builder: &mut FlatBufferBuilder<'_>,
+        channel: usize,
+        channel_values: &[f64],
+    ) {
+        self.decimators[channel].push(channel_values, &mut self.values);
+        let mut start = 0;
+        for (index, segment) in self.segments.iter().enumerate() {
+            let Some(values) = self.values.get(start..start + segment.len) else {
+                break;
+            };
+            start += segment.len;
+            builder.reset();
+            let values_fb = builder.create_vector(values);
+            let scan_args = ScanArgs {
+                first_sample_unix_ns: segment.first_sample_unix_ns,
+                sample_interval_ns: self.sample_interval_ns,
+                actual_scan_rate_hz: self.rate_hz,
+                sequence: self.sequence + index as u64,
+                values: Some(values_fb),
+            };
+            let scan_offset = sampler::Scan::create(builder, &scan_args);
+            builder.finish(scan_offset, None);
+            let data = builder.finished_data().to_vec();
+            if let Err(e) = client
+                .publish(self.subjects[channel].clone(), data.into())
+                .await
+            {
+                self.publish_failures += 1;
+                if self.publish_failures % VIEW_PUBLISH_LOG_EVERY == 1 {
+                    eprintln!(
+                        "[run #{run_id}] Failed to publish view message ({} failure(s) this run): {}",
+                        self.publish_failures, e
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Runs one LabJack streaming session with a fixed configuration.
 ///
 /// In order, the session:
@@ -1480,6 +1621,9 @@ fn derive_sample_interval_ns(actual_rate: f64) -> Result<u64, LJMError> {
 /// 5. Reads batches on a blocking thread, replaces LJM dummy values with NaN,
 ///    splits each batch by channel, encodes one FlatBuffer `Scan` per channel, and
 ///    publishes it to the channel's subject.
+/// 6. When the scan rate is above [`view::VIEW_MAX_HZ`], also low-pass filters and
+///    decimates each channel and publishes the result on the channel's view
+///    subject with core NATS ([`ViewStream`]). JetStream does not capture it.
 ///
 /// It runs until the configuration changes, shutdown is signaled, or an error
 /// occurs. A publish that fails is logged and that channel's message for the batch
@@ -1492,6 +1636,7 @@ fn derive_sample_interval_ns(actual_rate: f64) -> Result<u64, LJMError> {
 /// * `config_rx` - Configuration channel; any change ends the session.
 /// * `shutdown_rx` - Shutdown flag; `true` ends the session.
 /// * `js` - JetStream context of the local NATS server.
+/// * `client` - Client of the same NATS connection, for the view stream.
 ///
 /// # Returns
 ///
@@ -1511,6 +1656,7 @@ async fn sample_with_config(
     config_rx: &mut watch::Receiver<SampleConfig>,
     shutdown_rx: &mut watch::Receiver<bool>,
     js: &jetstream::Context,
+    client: &async_nats::Client,
 ) -> Result<(), LJMError> {
     ensure_stream_exists(
         &js,
@@ -1577,6 +1723,7 @@ async fn sample_with_config(
         "[run #{run_id}] Derived sample interval: {} ns from actual scan rate {} Hz",
         sample_interval_ns, actual_rate
     );
+    let mut view_stream = ViewStream::for_run(run_id, &cfg, actual_rate, sample_interval_ns);
 
     // Up to 32 raw batches can wait between the reader thread and this task.
     let (scan_tx, mut scan_rx) = mpsc::channel::<Vec<f64>>(32);
@@ -1681,6 +1828,10 @@ async fn sample_with_config(
                         skipped, sequence
                     );
                 }
+                if let Some(view) = view_stream.as_mut() {
+                    view.timeline
+                        .push_batch(first_sample_unix_ns, batch_samples, &mut view.segments);
+                }
                 let mut acks = Vec::with_capacity(num_channels);
                 // Each await only queues the message on the client's command
                 // channel; it waits only if that channel is full, and keeps the
@@ -1705,6 +1856,14 @@ async fn sample_with_config(
                         Ok(ack) => acks.push(ack),
                         Err(e) => eprintln!("[run #{run_id}] Failed to publish to NATS: {}", e),
                     }
+
+                    if let Some(view) = view_stream.as_mut() {
+                        view.publish_channel(run_id, client, &mut builder, channel, &channel_values)
+                            .await;
+                    }
+                }
+                if let Some(view) = view_stream.as_mut() {
+                    view.sequence += view.segments.len() as u64;
                 }
                 // Confirm JetStream stored every channel's message without
                 // holding up the next LabJack read.
@@ -1767,6 +1926,7 @@ async fn sample_with_config(
 /// * `config_rx` - Configuration channel fed by [`watch_kv_config`].
 /// * `shutdown_rx` - Shutdown flag shared with the rest of the process.
 /// * `js` - JetStream context of the local NATS server.
+/// * `client` - Client of the same NATS connection, for the view stream.
 ///
 /// # Returns
 ///
@@ -1778,6 +1938,7 @@ async fn run_sampler(
     mut config_rx: tokio::sync::watch::Receiver<SampleConfig>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     js: jetstream::Context,
+    client: async_nats::Client,
 ) -> bool {
     let mut run_id = 0;
     let mut consecutive_failures = 0usize;
@@ -1816,7 +1977,8 @@ async fn run_sampler(
         );
 
         let mut had_error = false;
-        match sample_with_config(run_id, cfg, &mut config_rx, &mut shutdown_rx, &js).await {
+        match sample_with_config(run_id, cfg, &mut config_rx, &mut shutdown_rx, &js, &client)
+            .await {
             Ok(()) => {
                 consecutive_failures = 0;
             }
@@ -1893,7 +2055,7 @@ async fn main() -> Result<(), LJMError> {
         .map_err(|e| LJMError::LibraryError(format!("NATS connect failed: {}", e)))?;
 
     println!("Connected to sample NATS via creds!");
-    let sample_js = nats_config::jetstream_context(sample_nc);
+    let sample_js = nats_config::jetstream_context(sample_nc.clone());
 
     let bucket = std::env::var("CFG_BUCKET").unwrap_or_else(|_| "avenabox".into());
     let key = std::env::var("CFG_KEY")
@@ -1923,6 +2085,7 @@ async fn main() -> Result<(), LJMError> {
         config_rx.clone(),
         shutdown_rx.clone(),
         sample_js.clone(),
+        sample_nc.clone(),
     ));
     tokio::spawn(watch_kv_config(
         store.clone(),

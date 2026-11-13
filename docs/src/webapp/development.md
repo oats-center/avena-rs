@@ -30,6 +30,7 @@ on the network.
 | `src/lib/config-store.ts` | The login data, the connection the pages share, and reading and writing LabJack configurations in the key-value bucket |
 | `src/lib/subjects.ts` | Subject names, matching `rust-ljm/src/subjects.rs` |
 | `src/lib/flatbuffer-parser.ts` | Decoding live `Scan` messages |
+| `src/lib/view-stream.ts` | The decimated view stream of devices above 2000 Hz: its rate, and falling back to the live subjects when a streamer publishes none |
 | `src/lib/calibration.ts` | Volts to engineering units, matching `rust-ljm/src/calibration.rs` |
 | `src/lib/labjack-config.ts` | LabJack configuration types and filling in missing fields |
 | `src/lib/rate-limit.ts`, `src/lib/sensor-presets.ts` | The T7's scan rate limits per gain, and the sensor types' parameters and starting setups |

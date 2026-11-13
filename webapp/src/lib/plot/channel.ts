@@ -182,7 +182,7 @@ export const MAX_BUFFER_POINTS = 400_000;
  * {@link SNAPSHOT_OVERSCAN_FACTOR} windows the plot needs must stay within
  * {@link MAX_BUFFER_POINTS}.
  *
- * @param scanRateHz - Configured scan rate.
+ * @param scanRateHz - Sample rate of the plotted data (`LiveFeed.liveRateHz`).
  * @param windowSec - Time window, seconds.
  */
 export function windowSupported(scanRateHz: number, windowSec: number): boolean {
@@ -193,7 +193,7 @@ export function windowSupported(scanRateHz: number, windowSec: number): boolean 
  * Picks the time window the screen starts with: the longest preset that is not longer
  * than the automatic window (see {@link deriveAutoTimeWindowSec}), else the shortest.
  *
- * @param scanRateHz - Configured scan rate.
+ * @param scanRateHz - Sample rate of the plotted data (`LiveFeed.liveRateHz`).
  *
  * @example
  * ```ts
@@ -218,7 +218,7 @@ export function defaultWindowSec(scanRateHz: number): number {
  * whose messages arrive a read before or after the trigger channel's. The result never
  * exceeds {@link MAX_BUFFER_POINTS}.
  *
- * @param scanRateHz - Configured scan rate.
+ * @param scanRateHz - Sample rate of the plotted data (`LiveFeed.liveRateHz`).
  * @param scansPerRead - Configured scans per read; values below 1 count as 1.
  * @param windowSec - Time window, seconds.
  */

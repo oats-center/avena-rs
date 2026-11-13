@@ -29,10 +29,22 @@
     /** The shared connection the cards subscribe on; `null` until the first load. */
     let service = $state.raw<NatsService | null>(null);
     /**
+     * Keys of devices above 2000 Hz whose streamer publishes no view stream (reported
+     * by their card): they count at their full rate in the budget and use the live
+     * subjects. Kept until the page is left. Replaced, not mutated.
+     */
+    let noView = $state.raw<ReadonlySet<string>>(new Set());
+    /**
      * Which cards draw sparklines, in card order: the page's cards share one bandwidth
      * budget (see `planSparklines`); the others only probe for their state.
      */
-    const sparklines = $derived(planSparklines(Array.from(labjacks.values(), (config) => config.sensor_settings)));
+    const sparklines = $derived(
+        planSparklines(
+            Array.from(labjacks.values(), (config) => config.sensor_settings),
+            undefined,
+            Array.from(labjacks.keys(), (key) => noView.has(key))
+        )
+    );
     let editor = $state<Editor>({ s: "closed" });
     /** Why the last save failed; shown at the top of the setup screen. */
     let saveError = $state<string>("");
@@ -202,7 +214,9 @@ range and its channels. The state comes from the device's live subjects
 (`avenars.<site>.<box>.<source>.live.chNN`, core NATS subscriptions on the shared
 connection): Recording while messages arrive, No data when `labjack_on_off` is set but
 none arrived for 5 s, Stopped when it is not. All cards together may receive 20 kS/s
-(scan rate x channels, `planSparklines` in `$lib/device-live`): a device inside that
+(received rate x channels, `planSparklines` in `$lib/device-live`; above 2000 Hz a
+device is received on its view subjects at no more than 2000 Hz, so six channels at
+10 kHz count 12 kS/s, unless its streamer publishes no view stream): a device inside that
 budget subscribes to its first 6 channels and draws each as a 5 s sparkline with its
 latest calibrated value; any other device receives one message every 2 s from one
 channel, for the state only. Cards unsubscribe when the page is left, the setup screen
@@ -266,6 +280,7 @@ key behind, is a dismissible line above the cards.
                 <div class="grid grid-cols-[repeat(auto-fill,minmax(min(340px,100%),1fr))] gap-5">
                     {#each Array.from(labjacks) as [key, config], index (key)}
                         <DeviceCard id={key} {config} {service} sparklines={sparklines[index] ?? false}
+                            fullRate={noView.has(key)} onNoView={() => (noView = new Set(noView).add(key))}
                             onEdit={() => setEditor({ s: "editing", key, original: config })} />
                     {/each}
                     <button type="button" id="add-device" class="flex min-h-[240px] items-center justify-center gap-2.5 rounded-xl border border-dashed border-edge text-[15px] text-muted hover:text-base-content"

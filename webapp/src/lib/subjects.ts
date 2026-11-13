@@ -10,6 +10,9 @@
  * - Structured, keyed by identity: `avenars.<site>.<box>.<source>.live.chNN`, for
  *   example `avenars.i69.i69-mu1.i69-lj2.live.ch11`. Every token is sanitized.
  *
+ * Above 2000 Hz each channel also has a view subject, the same name with `view` in
+ * place of `live` (legacy: of `data`), carrying a decimated copy for live plots.
+ *
  * The structured layout is used when the root is `avenars` or any of site, box or
  * source ID is set.
  *
@@ -208,12 +211,53 @@ function sourceIdentity(
  * ```
  */
 export function liveLabJackChannelSubject(config: LabJackSubjectConfig, channel: number): string {
+  return channelSubject(config, "live", padChannel(channel));
+}
+
+/**
+ * Builds a per-channel data subject of one source: the one place that knows both
+ * layouts, shared by the live and view builders.
+ *
+ * @param config - LabJack config.
+ * @param stream - `live` for the full-rate stream, `view` for the thinned copy. The
+ *   legacy layout names the full-rate stream `data`.
+ * @param channelToken - Last token, `chNN` (or `ch##` for a display pattern).
+ */
+function channelSubject(config: LabJackSubjectConfig, stream: "live" | "view", channelToken: string): string {
   if (!usesStructuredNamespace(config)) {
-    return `${config.nats_subject}.${padAsset(config.asset_number)}.data.${padChannel(channel)}`;
+    return `${config.nats_subject}.${padAsset(config.asset_number)}.${stream === "live" ? "data" : "view"}.${channelToken}`;
   }
 
   const { root, site, box, source } = sourceIdentity(config);
-  return `${root}.${site}.${box}.${source}.live.${padChannel(channel)}`;
+  return `${root}.${site}.${box}.${source}.${stream}.${channelToken}`;
+}
+
+/**
+ * Builds the view subject for one LabJack channel: the live subject with the token
+ * `live` (legacy: `data`) replaced by `view`.
+ *
+ * Above 2000 Hz the streamer also publishes each channel there, low-pass filtered and
+ * decimated, for live plots over a slow link (see `view-stream.ts`). At lower rates
+ * nothing is published on it. Identity, sanitizing and fallbacks are those of
+ * {@link liveLabJackChannelSubject}.
+ *
+ * @param config - LabJack config.
+ * @param channel - LabJack channel number.
+ * @returns The subject of that channel's decimated FlatBuffer `Scan` messages.
+ *
+ * @example
+ * ```ts
+ * viewLabJackChannelSubject({ nats_subject: "avenabox", asset_number: 1456 }, 11);
+ * // "avenabox.1456.view.ch11"
+ * viewLabJackChannelSubject({
+ *   nats_subject: "avenars", asset_number: 1456,
+ *   site_id: "i69", box_id: "i69-mu1", source_id: "i69-lj2",
+ * }, 11);
+ * // "avenars.i69.i69-mu1.i69-lj2.view.ch11"
+ * ```
+ */
+export function viewLabJackChannelSubject(config: LabJackSubjectConfig, channel: number): string {
+  return channelSubject(config, "view", padChannel(channel));
 }
 
 /**
@@ -227,12 +271,7 @@ export function liveLabJackChannelSubject(config: LabJackSubjectConfig, channel:
  * @returns For example `avenars.i69.i69-mu1.i69-lj2.live.ch##`.
  */
 export function liveLabJackChannelPattern(config: LabJackSubjectConfig): string {
-  if (!usesStructuredNamespace(config)) {
-    return `${config.nats_subject}.${padAsset(config.asset_number)}.data.ch##`;
-  }
-
-  const { root, site, box, source } = sourceIdentity(config);
-  return `${root}.${site}.${box}.${source}.live.ch##`;
+  return channelSubject(config, "live", "ch##");
 }
 
 /**

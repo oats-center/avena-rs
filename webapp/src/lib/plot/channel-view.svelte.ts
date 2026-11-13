@@ -36,7 +36,7 @@ export class ChannelView {
      */
     live: LiveChannel = createLiveChannel();
     /**
-     * The channel's noise filters, or `null` when none runs at the configured rate.
+     * The channel's noise filters, or `null` when none runs at the rate of the live data.
      * Not reactive; see `live-filter.ts`.
      */
     filter: LiveChannelFilter | null = null;
@@ -69,15 +69,22 @@ export class ChannelView {
     /**
      * Sets up the channel's noise filters from its config.
      *
+     * A filter the channel already has is kept (with its filtered/raw choice) when
+     * filters still run at the rate, so this can be called again when the rate of the
+     * live data turns out different.
+     *
      * @param settings - The channel's `sensor_settings.filters` entry, if any.
      * @param calibration - The channel's calibration.
-     * @param scanRateHz - Configured scan rate, which decides whether the filters can
-     *   run; the filter itself follows the rate of the data.
+     * @param liveRateHz - Sample rate of the data the channel receives (the view
+     *   rate for a fast device, see `LiveFeed.liveRateHz`), which decides whether the
+     *   filters can run; the filter itself follows the rate of each message.
      */
-    configureFilter(settings: ChannelFilterSettings | undefined, calibration: CalibrationSpec, scanRateHz: number) {
-        this.filter = null;
-        if (!settings || !hasActiveFilters(settings) || !planFilters(settings, scanRateHz).active) return;
-        this.filter = new LiveChannelFilter(settings, calibration);
+    configureFilter(settings: ChannelFilterSettings | undefined, calibration: CalibrationSpec, liveRateHz: number) {
+        if (!settings || !hasActiveFilters(settings) || !planFilters(settings, liveRateHz).active) {
+            this.filter = null;
+            return;
+        }
+        this.filter ??= new LiveChannelFilter(settings, calibration);
     }
 
     /**

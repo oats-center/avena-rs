@@ -25,6 +25,7 @@
     import type { ChannelView } from "$lib/plot/channel-view.svelte";
     import { ExportJob } from "$lib/plot/export-job.svelte";
     import { LiveFeed } from "$lib/plot/live-feed.svelte";
+    import { viewRateHz } from "$lib/view-stream";
     import {
         DEFLECTION_UNIT,
         captureDeflection,
@@ -373,7 +374,7 @@
             : decodePlotState(new URLSearchParams(window.location.search), {
                   enabled: settings.channels_enabled,
                   maxChannels: maxPlotChannels,
-                  scanRateHz: settings.scan_rate_hz
+                  scanRateHz: viewRateHz(settings.scan_rate_hz)
               });
         selectedPlotChannels = saved.channels
             ? new Set(saved.channels)
@@ -599,7 +600,10 @@ subscribes again from the config in memory, keeping the screen's settings.
 
 Live data (`LiveFeed` in `$lib/plot/live-feed.svelte`): subscribes only to the ticked
 channels (two at first, at most `PUBLIC_MAX_PLOT_CHANNELS` or two), one subject each,
-built by `liveLabJackChannelSubject`. Ticking a channel subscribes it and starts a
+built by `liveLabJackChannelSubject`; above 2000 Hz the view subjects
+(`viewLabJackChannelSubject`, a decimated copy, see `$lib/view-stream`), and the header
+then reads e.g. `10000 Hz · view 2000 Hz`. The windows on offer follow the rate of the
+plotted data (`feed.liveRateHz`). Ticking a channel subscribes it and starts a
 fresh trace; unticking unsubscribes it and drops its buffer. On each animation frame
 the feed decodes queued `Scan` messages in order within a time budget (a 1 s timer
 takes over in background tabs), applies calibration and the channel's noise filters,
@@ -645,7 +649,7 @@ opens with the range the plot shows and the shown channels.
             <h1 class="mr-4 text-lg font-semibold">{labjackConfig?.labjack_name ?? `LabJack ${assetNumber}`}</h1>
             {#if labjackConfig}
                 <span class="num text-[13px] text-muted">
-                    {labjackConfig.sensor_settings.scan_rate_hz} Hz · ±{inputRangeVolts(labjackConfig.sensor_settings.gains)} V
+                    {labjackConfig.sensor_settings.scan_rate_hz} Hz{feed?.source === "view" ? ` · view ${Number(feed.liveRateHz.toFixed(1))} Hz` : ""} · ±{inputRangeVolts(labjackConfig.sensor_settings.gains)} V
                 </span>
             {/if}
         </div>
@@ -736,7 +740,7 @@ opens with the range the plot shows and the shown channels.
                                 type="button"
                                 data-window={seconds}
                                 aria-pressed={scope.windowSec === seconds}
-                                disabled={!windowSupported(feed.config.sensor_settings.scan_rate_hz, seconds)}
+                                disabled={!windowSupported(feed.liveRateHz, seconds)}
                                 class="disabled:opacity-40"
                                 onclick={() => act(() => scope.setWindow(seconds))}
                             >{seconds} s</button>

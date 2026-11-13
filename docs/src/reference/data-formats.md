@@ -38,6 +38,75 @@ flatc --rust -o rust-ljm/src rust-ljm/src/data.fbs
 flatc --ts --gen-object-api -o webapp/src/lib rust-ljm/src/data.fbs
 ```
 
+## View messages
+
+When the scan rate is above 2000 Hz, each channel also has a
+[view subject](subjects.md#view-subjects) that carries a decimated copy for
+live plots. A view message is the same `Scan` table with these meanings:
+
+| Field | In a view message |
+|---|---|
+| `values` | Low-pass filtered samples, one for every `D` live samples, raw volts |
+| `sample_interval_ns` | `D` times the live sample interval |
+| `actual_scan_rate_hz` | The LabJack's scan rate divided by `D` |
+| `first_sample_unix_ns` | Time of `values[0]`, with the filter delay already removed |
+| `sequence` | Its own counter, starting at 0 when streaming starts, the same for all channels of one message group; a gap means view messages were lost |
+
+`D = ceil(rate / 2000)`. View messages are not stored: the archive, exports
+and Parquet files contain only the full-rate live data.
+
+### Filter
+
+Keeping every `D`-th sample on its own would fold everything above the new
+Nyquist frequency back into the plot as false signals. Each channel therefore
+goes through a low-pass filter first (`rust-ljm/src/view.rs`): a linear-phase
+FIR filter, a sinc shaped by a Kaiser window. Relative to the view sample rate
+`fs_out = rate / D`:
+
+| Property | Specification | Measured |
+|---|---|---|
+| Passband, 0 to `0.40 × fs_out` | ripple at most 0.01 dB | 0.0008 dB |
+| Stopband, from `0.50 × fs_out` (the view Nyquist) | at least 80 dB down | 81 to 82 dB |
+| Gain at DC | exactly 1 | 1 |
+| Step response | | about 9 % over- and undershoot, symmetric around the edge |
+
+| Scan rate | `D` | View rate | Passband to | Taps | Filter delay |
+|---|---|---|---|---|---|
+| 10 kHz | 5 | 2000 Hz | 800 Hz | 259 | 12.9 ms |
+| 5 kHz | 3 | 1666.7 Hz | 667 Hz | 157 | 15.6 ms |
+| 4 kHz | 2 | 2000 Hz | 800 Hz | 105 | 13.0 ms |
+| 2.5 kHz | 2 | 1250 Hz | 500 Hz | 105 | 20.8 ms |
+
+The Kaiser window parameter is 8.08 for every factor. The tap count is odd, so
+the delay is a whole number of live samples and the same at every frequency:
+waveform shapes are kept, and a sharp edge rings a little both before and after
+it rather than being smeared one way.
+
+Signal content between `0.40 × fs_out` and the view Nyquist is progressively
+attenuated, and content above it is removed. To see it, zoom into archived
+data, which is always full rate.
+
+### View timestamps
+
+Each view sample is stamped with the live timestamp of the sample at the centre
+of its filter window, so the filter delay is compensated: a feature has the same
+time in view and live data, to the nanosecond. When the streamer adjusts its
+timeline between two reads (see [Timestamps](#timestamps)), the view samples
+on either side of the adjustment go into separate messages, so
+`first_sample_unix_ns + i * sample_interval_ns` stays exact within a message.
+For that reason a read can occasionally produce two view messages per channel,
+and a small read may produce none.
+
+The first view sample of a stream is half a filter length after the first live
+sample (12.9 ms at 10 kHz) and is published once a full filter length of real
+samples has arrived (25.9 ms at 10 kHz). Nothing is invented before the start
+of the stream. View samples arrive later than the live samples they describe by
+the filter delay plus up to one read.
+
+A view sample is `NaN` when any live sample in its filter window is `NaN`, so
+one skipped sample blanks one filter length of the view (25.9 ms at 10 kHz) and
+nothing more.
+
 ## Timestamps
 
 The LabJack does not timestamp samples. The streamer stamps the first read of a

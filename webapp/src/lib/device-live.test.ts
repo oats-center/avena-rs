@@ -46,8 +46,7 @@ describe('planSparklines', () => {
 
     it('shares 20 kS/s between the devices of a page, in order', () => {
         expect(planSparklines([device(2000, 6)])).toEqual([true]);
-        expect(planSparklines([device(10_000, 6)])).toEqual([false]);
-        expect(planSparklines([device(20_000, 1), device(100, 1)])).toEqual([true, false]);
+        expect(planSparklines([device(2000, 6), device(2000, 4), device(100, 1)])).toEqual([true, true, false]);
         expect(planSparklines([device(2000, 6), device(2000, 6), device(1000, 2), device(100, 0)])).toEqual([
             true,
             false,
@@ -55,6 +54,21 @@ describe('planSparklines', () => {
             false
         ]);
         expect(planSparklines([device(100, 2, false)])).toEqual([false]);
+    });
+
+    it('counts a device above 2000 Hz at its view rate', () => {
+        expect(sparkCost(device(10_000, 6))).toBe(12_000);
+        expect(sparkCost(device(5000, 3))).toBeCloseTo(5000);
+        expect(sparkCost(device(2500, 2))).toBe(2500);
+        expect(planSparklines([device(10_000, 6)])).toEqual([true]);
+        expect(planSparklines([device(10_000, 6), device(10_000, 6), device(10_000, 4)])).toEqual([true, false, true]);
+    });
+
+    it('counts a device without a view stream at its full rate', () => {
+        expect(sparkCost(device(10_000, 6), true)).toBe(60_000);
+        expect(sparkCost(device(1000, 2), true)).toBe(2000);
+        expect(planSparklines([device(10_000, 6), device(10_000, 1)], undefined, [true, true])).toEqual([false, true]);
+        expect(planSparklines([device(10_000, 6), device(10_000, 6)], undefined, [true, false])).toEqual([false, true]);
     });
 });
 
@@ -195,5 +209,80 @@ describe('DeviceWatch', () => {
         expect(subs).toHaveLength(3);
         watch.close();
         expect(subs[2].active).toBe(false);
+    });
+
+    const fast = () => {
+        const c = config();
+        c.sensor_settings.scan_rate_hz = 10_000;
+        return c;
+    };
+
+    it('subscribes to the view subjects of a device above 2000 Hz', () => {
+        const { subs, connection } = fakeConnection();
+        const watch = new DeviceWatch(connection, fast(), true, () => 0);
+        expect(watch.source).toBe('view');
+        expect(subs.slice(0, 6).every((s) => s.max === undefined && /\.view\.ch0[0-5]$/.test(s.subject))).toBe(true);
+        // One message from a live subject shows whether the streamer publishes at all.
+        expect(subs).toHaveLength(7);
+        expect(subs[6].max).toBe(1);
+        expect(subs[6].subject).toMatch(/\.live\.ch00$/);
+        expect(new DeviceWatch(fakeConnection().connection, config(), true).source).toBe('live');
+        watch.close();
+    });
+
+    it('reports a streamer without a view stream once, 3 s after live data', () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const { subs, connection } = fakeConnection();
+        let now = 0;
+        const onNoView = vi.fn();
+        const watch = new DeviceWatch(connection, fast(), true, () => now, { onNoView });
+        const run = (ms: number) => {
+            for (let passed = 0; passed < ms; passed += 250) {
+                now += 250;
+                watch.tick();
+            }
+        };
+        run(10_000); // silent device
+        expect(onNoView).not.toHaveBeenCalled();
+        subs[6].deliver();
+        run(2750);
+        expect(onNoView).not.toHaveBeenCalled();
+        run(250);
+        expect(onNoView).toHaveBeenCalledTimes(1);
+        run(10_000);
+        expect(onNoView).toHaveBeenCalledTimes(1);
+        watch.close();
+
+        // The owner then watches again at the full rate: live subjects, no sentinel.
+        const again = fakeConnection();
+        const full = new DeviceWatch(again.connection, fast(), true, () => now, { fullRate: true, onNoView });
+        expect(full.source).toBe('live');
+        expect(again.subs).toHaveLength(6);
+        expect(again.subs.every((s) => /\.live\.ch0[0-5]$/.test(s.subject))).toBe(true);
+        vi.restoreAllMocks();
+    });
+
+    it('does not report when view data arrives', () => {
+        const { subs, connection } = fakeConnection();
+        let now = 0;
+        const onNoView = vi.fn();
+        const watch = new DeviceWatch(connection, fast(), true, () => now, { onNoView });
+        subs[6].deliver();
+        subs[3].deliver();
+        for (let i = 0; i < 40; i++) {
+            now += 250;
+            watch.tick();
+        }
+        expect(onNoView).not.toHaveBeenCalled();
+        watch.close();
+    });
+
+    it('probes the live subject of a fast device without sparklines', () => {
+        const { subs, connection } = fakeConnection();
+        const watch = new DeviceWatch(connection, fast(), false, () => 0);
+        watch.tick();
+        expect(subs).toHaveLength(1);
+        expect(subs[0].subject).toMatch(/\.live\.ch00$/);
+        watch.close();
     });
 });

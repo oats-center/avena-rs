@@ -4,6 +4,7 @@ import {
     labjackConfigKey,
     liveLabJackChannelPattern,
     liveLabJackChannelSubject,
+    viewLabJackChannelSubject,
     padChannel
 } from './subjects';
 import { normalizeLabJackConfig } from './labjack-config';
@@ -125,5 +126,26 @@ describe('subject strings (pinned)', () => {
         expect(liveLabJackChannelSubject(legacy, 3)).toBe('avenabox.unknown-site.unknown-box.lj2.live.ch03');
         const unnamed = normalizeLabJackConfig({ labjack_name: '', asset_number: 1456, nats_subject: 'avenabox' })!;
         expect(liveLabJackChannelSubject(unnamed, 3)).toBe('avenabox.1456.data.ch03');
+    });
+});
+
+describe('viewLabJackChannelSubject', () => {
+    it('is the live subject with `view` in place of `live` or `data`', () => {
+        const structured = { nats_subject: 'avenars', asset_number: 1456, labjack_name: 'LJ2', site_id: 'I69', box_id: 'i69 mu1', source_id: 'i69-lj2' };
+        expect(viewLabJackChannelSubject(structured, 3)).toBe('avenars.i69.i69-mu1.i69-lj2.view.ch03');
+        expect(viewLabJackChannelSubject({ nats_subject: 'avenabox', asset_number: 7 }, 11)).toBe('avenabox.007.view.ch11');
+        expect(viewLabJackChannelSubject({ nats_subject: 'avenabox', asset_number: 7, labjack_name: 'LJ.2' }, 3)).toBe('avenabox.007.view.ch03');
+        for (const config of [
+            structured,
+            { nats_subject: 'avenars', asset_number: 7 },
+            { nats_subject: 'avenabox', asset_number: 7, box_id: 'mu1' },
+            { nats_subject: 'avenabox', asset_number: 1456 }
+        ]) {
+            const live = liveLabJackChannelSubject(config, 12).split('.');
+            const view = viewLabJackChannelSubject(config, 12).split('.');
+            const at = live.length - 2;
+            expect(['live', 'data']).toContain(live[at]);
+            expect(view).toEqual([...live.slice(0, at), 'view', live[at + 1]]);
+        }
     });
 });

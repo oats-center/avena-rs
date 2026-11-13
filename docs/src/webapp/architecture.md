@@ -67,8 +67,12 @@ message periods, for a device that publishes less often), Stopped when
 
 How much a card receives depends on bandwidth. A sample is 8 bytes, so
 20 kS/s is about 160 kB/s, close to the whole ~0.2 MB/s link to a site. The
-cards of the page therefore share a budget of 20 kS/s (scan rate × channels,
-at most six channels per device, given out in card order):
+cards of the page therefore share a budget of 20 kS/s (received rate ×
+channels, at most six channels per device, given out in card order). A device
+above 2000 Hz is received on its view subjects at no more than 2000 Hz, so
+six channels at 10 kHz count 12 kS/s. If its streamer publishes live data but
+no view data for 3 s, the card reports it and the device counts at its full
+rate from then on:
 
 - A device inside the budget subscribes to its first six enabled channels and
   draws each as a sparkline row: name, the last 5 s reduced to 60 min/max
@@ -76,8 +80,7 @@ at most six channels per device, given out in card order):
   four times a second.
 - Any other device, and one that is switched off, lists its channels by sensor
   type and only probes: every 2 s it subscribes to one channel for a single
-  message (`max: 1`). Six channels at 10 kHz would be 480 kB/s in full; the
-  probe costs one message every 2 s.
+  message (`max: 1`) of the live subject.
 
 Cards unsubscribe when you leave the page, open the setup screen or save a
 changed configuration.
@@ -110,6 +113,21 @@ You choose up to two channels to plot, and the page subscribes to the live
 subjects of those channels only, with plain NATS subscriptions. Subscriptions
 follow the selection: deselecting a channel unsubscribes it and drops what it
 had, and selecting it again starts an empty plot that fills from that moment.
+
+Above 2000 Hz the link to a site cannot carry the full rate (six channels at
+10 kHz are about 500 kB/s on a ~200 kB/s link), so the page subscribes to the
+channels' view subjects (`live` replaced by `view`): a copy the streamer
+low-pass filters and decimates to at most 2000 Hz (`src/lib/view-stream.ts`).
+The header then reads, for example, `10000 Hz · view 2000 Hz`. Everything on
+the live path runs at that view rate (`LiveFeed.liveRateHz`): buffer length,
+the windows on offer, redraw pacing, and whether a noise filter can run. The
+filters, the geophone correction and gap detection take the rate from each
+message's own sample interval, and a message whose rate is more than 1 % from
+the expected one replaces it. Downloads are not affected: they read the
+archive, which keeps the full rate. If the streamer publishes live data but
+no view data for 3 s (a streamer without the view stream), the page goes back
+to the live subjects at the full rate, once, with a console warning.
+
 Messages arrive as FlatBuffer `Scan`s (see [Data
 formats](../reference/data-formats.md#live-messages)). Every message is queued
 in arrival order until the page next gets to it. The queue is bounded at 5,000
@@ -260,7 +278,7 @@ and of a capture; the trigger position says what share of it lies before the
 trigger. Each channel's buffer keeps 1.25 windows (at least 2,000 samples)
 plus headroom, capped at 400,000 samples per channel, about 250 MB for six
 channels. That covers 30 s up to 10.6 kHz; a window that does not fit at the
-configured rate is disabled.
+rate of the plotted data (the view rate above 2000 Hz) is disabled.
 
 The trigger is the same detector as before (`src/lib/plot/trigger.ts`): a
 hysteresis band of 1 % of the source's Y range, no new trigger inside a

@@ -234,6 +234,53 @@ pub fn live_labjack_channel_subject(
     )
 }
 
+/// Builds the view subject for one LabJack channel.
+///
+/// The view subject carries the decimated copy of a fast channel for the live plot
+/// (see the `view` module of the streamer). It is the live subject from
+/// [`live_labjack_channel_subject`] with the purpose token replaced by `view`:
+/// `<root>.<site>.<box>.<source>.view.<channel>` for structured configs and
+/// `<root>.<asset>.view.<channel>` for legacy ones (where the live token is
+/// `data`). It never matches the wildcard from [`live_labjack_stream_subject`], so
+/// JetStream does not capture it and it is not archived.
+///
+/// The arguments are those of [`live_labjack_channel_subject`].
+///
+/// # Examples
+///
+/// ```text
+/// ("avenabox", 1456, 11, None, None, None, None, None)
+///     -> "avenabox.1456.view.ch11"
+/// ("avenars", 1456, 11, Some("i69"), Some("i69-mu1"), Some("i69-lj2"), None, None)
+///     -> "avenars.i69.i69-mu1.i69-lj2.view.ch11"
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn view_labjack_channel_subject(
+    nats_subject: &str,
+    asset: u32,
+    channel: u8,
+    site_id: Option<&str>,
+    box_id: Option<&str>,
+    labjack_name: Option<&str>,
+    source_type: Option<&str>,
+    source_id: Option<&str>,
+) -> String {
+    let live = live_labjack_channel_subject(
+        nats_subject,
+        asset,
+        channel,
+        site_id,
+        box_id,
+        labjack_name,
+        source_type,
+        source_id,
+    );
+    // The purpose token is the second to last; the channel token has no dots.
+    let (head, channel_token) = live.rsplit_once('.').unwrap_or(("", &live));
+    let (prefix, _purpose) = head.rsplit_once('.').unwrap_or(("", head));
+    format!("{prefix}.view.{channel_token}")
+}
+
 /// Builds the JetStream subject wildcard for all live channels from one source.
 ///
 /// Legacy configs get `<root>.*.data.*`, which matches every asset under the root.
@@ -434,6 +481,85 @@ mod tests {
                 _ => return false,
             }
         }
+    }
+
+    /// View subjects replace the purpose token and are never captured by JetStream.
+    #[test]
+    fn view_subjects_replace_the_purpose_token_and_stay_out_of_the_stream() {
+        // (root, asset, site, box, labjack name, source id)
+        let configs: [(&str, u32, Option<&str>, Option<&str>, Option<&str>, Option<&str>); 6] = [
+            ("avenars", 1456, Some("i69"), Some("i69-mu1"), Some("i69-lj2"), None),
+            ("avenars", 42, None, None, None, None),
+            ("avenars", 7, Some(""), Some(""), Some("Unit A"), Some("")),
+            ("avenabox", 1456, None, None, None, None),
+            ("avenabox", 7, Some(""), None, Some("lj"), None),
+            // A legacy root that itself contains dots and words like `live`.
+            ("lab.live.data", 3, None, None, None, None),
+        ];
+        for (root, asset, site, box_id, name, source) in configs {
+            let stream = live_labjack_stream_subject(root, asset, site, box_id, name, None, source);
+            for channel in [0, 5, 11, 120] {
+                let live = live_labjack_channel_subject(
+                    root, asset, channel, site, box_id, name, None, source,
+                );
+                let view = view_labjack_channel_subject(
+                    root, asset, channel, site, box_id, name, None, source,
+                );
+                assert!(nats_subject_matches(&stream, &live));
+                assert!(
+                    !nats_subject_matches(&stream, &view),
+                    "{stream} must not capture {view}"
+                );
+                // Same subject apart from the purpose token.
+                let live_tokens: Vec<&str> = live.split('.').collect();
+                let view_tokens: Vec<&str> = view.split('.').collect();
+                assert_eq!(live_tokens.len(), view_tokens.len());
+                let purpose = live_tokens.len() - 2;
+                for (i, (l, v)) in live_tokens.iter().zip(&view_tokens).enumerate() {
+                    if i == purpose {
+                        assert!(*l == "live" || *l == "data");
+                        assert_eq!(*v, "view");
+                    } else {
+                        assert_eq!(l, v);
+                    }
+                }
+                // Older per-asset stream subjects that the streamer accepts as
+                // compatible do not capture view subjects either.
+                if let Some(prefix) = stream.strip_suffix(".*.data.*") {
+                    let per_asset = format!("{prefix}.{}.data.*", pad_asset(asset));
+                    assert!(stream_subject_is_compatible(&per_asset, &stream));
+                    assert!(nats_subject_matches(&per_asset, &live));
+                    assert!(!nats_subject_matches(&per_asset, &view));
+                }
+            }
+        }
+
+        assert_eq!(
+            view_labjack_channel_subject(
+                "avenars",
+                1456,
+                11,
+                Some("i69"),
+                Some("i69-mu1"),
+                Some("i69-lj2"),
+                None,
+                None,
+            ),
+            "avenars.i69.i69-mu1.i69-lj2.view.ch11"
+        );
+        assert_eq!(
+            view_labjack_channel_subject("avenabox", 1456, 11, None, None, None, None, None),
+            "avenabox.1456.view.ch11"
+        );
+        // A view wildcard is never accepted as a stand-in for the stream subject.
+        assert!(!stream_subject_is_compatible(
+            "avenabox.*.view.*",
+            "avenabox.*.data.*"
+        ));
+        assert!(!stream_subject_is_compatible(
+            "avenars.i69.i69-mu1.i69-lj2.view.*",
+            "avenars.i69.i69-mu1.i69-lj2.live.*"
+        ));
     }
 
     /// Without identity fields, the stream wildcard still covers every channel subject

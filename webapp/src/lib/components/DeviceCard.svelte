@@ -24,11 +24,15 @@
         service: NatsService | null;
         /** `true` to subscribe to the channels and draw them; `false` to probe only. */
         sparklines: boolean;
+        /** `true` once the device is known to publish no view stream: use its live subjects. */
+        fullRate?: boolean;
+        /** Called once when a device above 2000 Hz turns out to publish no view stream. */
+        onNoView?: () => void;
         /** Called by the settings button. */
         onEdit: () => void;
     }
 
-    let { id, config, service, sparklines, onEdit }: Props = $props();
+    let { id, config, service, sparklines, fullRate = false, onNoView, onEdit }: Props = $props();
 
     /** Sparkline box in path units; the SVG stretches it to the row. */
     const SPARK_WIDTH = 120;
@@ -57,7 +61,7 @@
             rows = [];
             return;
         }
-        const watch = new DeviceWatch(service.connection, watched, sparklines);
+        const watch = new DeviceWatch(service.connection, watched, sparklines, Date.now, { fullRate, onNoView: () => onNoView?.() });
         const staleMs = staleAfterMs(watched.sensor_settings);
         const refresh = () => {
             watch.tick();
@@ -101,7 +105,9 @@ config: Recording while messages arrive, No data when acquisition is enabled and
 arrived for 5 s (longer for a device that publishes less often), Stopped when
 acquisition is disabled, Checking for the first seconds. See `$lib/device-live`.
 
-With `sparklines` the card subscribes (core NATS) to its first 6 enabled channels and
+With `sparklines` the card subscribes (core NATS) to its first 6 enabled channels (above
+2000 Hz to their view subjects, unless `fullRate`; `onNoView` reports a streamer that
+publishes none) and
 shows a row per channel (`li[data-spark]`): name, the last 5 s as a min/max line, latest
 calibrated value with unit, updated 4 times a second. Without, it receives one message
 every 2 s from one channel, for the state only, and lists its channels by sensor type.
