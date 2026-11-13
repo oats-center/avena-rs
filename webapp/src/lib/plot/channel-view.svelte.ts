@@ -1,5 +1,5 @@
 /**
- * State of one channel on the live plot page: its settings, trigger state, the live
+ * State of one channel on the live plot page: its settings, acquisition state, the live
  * buffer and the snapshot the plot draws.
  *
  * The page keeps one {@link ChannelView} per enabled channel. Settings and trigger
@@ -10,8 +10,8 @@
  */
 import { applyAxisLimitInput, parseFiniteInput, type AxisLimits } from './axis';
 import {
+    DEFAULT_TRIGGER_SETTINGS,
     defaultAxisSettings,
-    defaultTriggerSettings,
     isTriggerMode,
     type AxisSettings,
     type ChannelPlotMode,
@@ -21,8 +21,19 @@ import type { CalibrationSpec } from '../calibration';
 import { describeFilters, hasActiveFilters, type ChannelFilterSettings } from '../filter-settings';
 import { planFilters, type FilterPlan } from '../filters';
 import { LiveChannelFilter } from './live-filter';
+import { computeValueRange } from './render';
 import { createLiveChannel, type DataPoint, type LiveChannel } from './stream';
-import { hasRequiredPreBuffer, type TriggerCapture, type TriggerSettings } from './trigger';
+import {
+    FRESH_EDGE,
+    RUNNING,
+    advanceTrigger,
+    triggerRule,
+    waitingState,
+    type Acquisition,
+    type EdgeState,
+    type TriggerRule,
+    type TriggerSettings
+} from './trigger';
 
 /** One channel of the plot page. */
 export class ChannelView {
@@ -35,18 +46,14 @@ export class ChannelView {
     /** Why the last typed axis limit was rejected, or `""`. */
     axisError = $state('');
     /** Trigger settings. Replaced, never changed in place. */
-    trigger = $state.raw<TriggerSettings>(defaultTriggerSettings(1));
-    /** True while a trigger capture is held. */
-    triggered = $state(false);
-    /** Time of the last trigger in Unix ms, or 0 when not triggered. */
-    triggerTime = $state(0);
-    /** True when the buffer spans the pre-trigger window. Set true in free run. */
-    prebufferReady = $state(false);
+    trigger = $state.raw<TriggerSettings>(DEFAULT_TRIGGER_SETTINGS);
     /**
-     * The current trigger capture, if any. `advanceTrigger` extends it in place; the
-     * plot reads its data again on each snapshot.
+     * Where the channel is in its acquisition: `running` in free run, else the trigger
+     * state with the capture it shows, if any. Replaced only when it changes.
      */
-    capture = $state.raw<TriggerCapture | null>(null);
+    acquisition = $state.raw<Acquisition>(RUNNING);
+    /** Edge detector state between batches. Not reactive. */
+    private edge: EdgeState = FRESH_EDGE;
     /** Copy of the newest part of the live buffer, drawn by the plot. */
     liveData = $state.raw<DataPoint[]>([]);
     /** Stream counters shown in Data Statistics; `null` until the first snapshot. */
@@ -70,24 +77,24 @@ export class ChannelView {
 
     /**
      * @param channel - LabJack channel number.
-     * @param autoTimeWindowSec - Automatic X window; the default X window and post
-     *   trigger window.
+     * @param autoTimeWindowSec - Automatic X window; the default X window.
      */
     constructor(channel: number, autoTimeWindowSec: number) {
         this.channel = channel;
         this.axis = defaultAxisSettings(autoTimeWindowSec);
-        this.trigger = defaultTriggerSettings(autoTimeWindowSec);
     }
 
     /**
-     * Empties the buffer, stream state, counters, snapshot and trigger capture, so the
-     * next data starts a fresh trace.
+     * Empties the buffer, stream state, counters and snapshot, so the next data starts
+     * a fresh trace, and arms the trigger. A complete capture is kept; one that was
+     * still collecting is dropped.
      */
     resetStream() {
+        const held = this.acquisition;
         this.live = createLiveChannel();
         this.filter?.reset();
-        this.clearTrigger();
-        this.prebufferReady = false;
+        this.arm();
+        if (held.kind === 'holding') this.acquisition = held;
         this.liveData = [];
         this.streamStatus = null;
     }
@@ -116,8 +123,9 @@ export class ChannelView {
 
     /**
      * Switches the plot between filtered and raw (calibrated) values. The live buffer
-     * is switched in place and the trigger is re-armed, since its level was crossed by
-     * the other trace.
+     * is switched in place and the trigger is armed again without its capture: the
+     * level was crossed by the other trace, and the capture shares its points with the
+     * buffer only as far back as the buffer reaches.
      *
      * @param show - `true` for filtered.
      */
@@ -125,32 +133,59 @@ export class ChannelView {
         if (this.showFiltered === show) return;
         this.showFiltered = show;
         this.filter?.setShowFiltered(show, this.live.buffer);
-        this.clearTrigger();
-    }
-
-    /** Arms the channel again: clears the trigger flag, time and capture. */
-    clearTrigger() {
-        this.triggered = false;
-        this.triggerTime = 0;
-        this.capture = null;
+        this.arm();
     }
 
     /**
-     * Stores a new or extended capture and the trigger flags derived from it.
-     *
-     * @param capture - The capture.
+     * The trigger rule for the current settings: the X window as the capture window,
+     * and for the automatic hysteresis the fixed Y range, or with auto Y the span of
+     * the live buffer. Samples more than 2.5 intervals apart count as a gap.
      */
-    setCapture(capture: TriggerCapture) {
-        this.capture = capture;
-        this.triggered = true;
-        this.triggerTime = capture.triggerTime;
+    private rule(): TriggerRule {
+        const { autoY, yMin, yMax, xWindowSec } = this.axis;
+        const range = autoY ? computeValueRange(this.live.buffer) : { min: yMin, max: yMax };
+        const intervalMs = this.live.stream?.lastIntervalMs ?? Number.POSITIVE_INFINITY;
+        return triggerRule(this.trigger, xWindowSec, range ? range.max - range.min : 0, 2.5 * intervalMs);
+    }
+
+    /**
+     * Arms the trigger from scratch: drops the capture and the detector state, so a
+     * signal already past the level has to cross it again. In free run it only clears.
+     */
+    arm() {
+        this.edge = FRESH_EDGE;
+        this.acquisition = isTriggerMode(this.mode) ? waitingState(this.live.buffer, this.rule()) : RUNNING;
+    }
+
+    /**
+     * Advances the acquisition after a batch was appended to the live buffer (see
+     * `advanceTrigger`). Does nothing in free run, or while single-shot holds a capture.
+     *
+     * @param chunkStartIndex - Index in the live buffer of the batch's first point.
+     * @param reset - The buffer was emptied before this batch (timeline jumped back).
+     * @param chunk - Points just appended, oldest first.
+     */
+    onChunk(chunkStartIndex: number, reset: boolean, chunk: DataPoint[]) {
+        const singleShot = this.mode === 'trigger_single';
+        if (!isTriggerMode(this.mode) || (singleShot && this.acquisition.kind === 'holding')) return;
+        const next = advanceTrigger(
+            { acquisition: this.acquisition, edge: this.edge },
+            singleShot,
+            this.rule(),
+            this.live.buffer,
+            chunkStartIndex,
+            reset,
+            chunk
+        );
+        this.edge = next.edge;
+        if (next.acquisition !== this.acquisition) this.acquisition = next.acquisition;
     }
 
     /**
      * Changes the plot mode.
      *
-     * Switching between the two trigger modes keeps the current capture; any other
-     * change clears it. The pre-buffer flag is recomputed from the live buffer.
+     * Going from single-shot to normal keeps the capture and carries on. Every other
+     * change arms from scratch, so entering single-shot never starts out holding.
      *
      * @param next - Mode chosen in the Plot Mode select.
      * @returns `false` when the mode did not change.
@@ -158,11 +193,8 @@ export class ChannelView {
     setMode(next: ChannelPlotMode): boolean {
         const current = this.mode;
         if (current === next) return false;
-        if (!isTriggerMode(next) || !isTriggerMode(current)) {
-            this.clearTrigger();
-        }
-        this.prebufferReady = isTriggerMode(next) ? hasRequiredPreBuffer(this.live.buffer, this.trigger) : true;
         this.mode = next;
+        if (!(current === 'trigger_single' && next === 'trigger_normal')) this.arm();
         return true;
     }
 
@@ -200,19 +232,26 @@ export class ChannelView {
     }
 
     /**
-     * Applies a typed trigger threshold or post-trigger window. Any finite threshold
-     * is accepted, including 0; the post window must be at least 0.01 s.
+     * Merges changes into the trigger settings and un-primes the edge detector, which
+     * was primed against the old level or edge. A capture is not affected.
      *
-     * @param field - Setting being edited.
+     * @param updates - Fields to change.
+     */
+    private updateTrigger(updates: Partial<TriggerSettings>) {
+        this.trigger = { ...this.trigger, ...updates };
+        this.edge = { ...this.edge, primed: false };
+    }
+
+    /**
+     * Applies a typed trigger level. Any finite number is accepted, including 0.
+     *
      * @param text - Text typed in the input.
      * @returns `null` when applied, else the value to put back into the input.
      */
-    commitTriggerNumber(field: 'threshold' | 'postTriggerWindowSec', text: string): string | null {
-        const value = parseFiniteInput(text);
-        if (value === null || (field === 'postTriggerWindowSec' && value < 0.01)) {
-            return String(this.trigger[field]);
-        }
-        this.trigger = { ...this.trigger, [field]: value };
+    commitTriggerLevel(text: string): string | null {
+        const level = parseFiniteInput(text);
+        if (level === null) return String(this.trigger.level);
+        this.updateTrigger({ level });
         return null;
     }
 
@@ -222,17 +261,17 @@ export class ChannelView {
      * @param type - `rising` or `falling`.
      */
     setTriggerEdge(type: TriggerSettings['type']) {
-        this.trigger = { ...this.trigger, type };
+        this.updateTrigger({ type });
     }
 
     /**
-     * Sets the pre-trigger share from typed text: an integer clamped to 0 to 95, and 0
+     * Sets the trigger position from typed text: an integer clamped to 0 to 95, and 0
      * for anything that is not a number.
      *
      * @param text - Text typed in the input.
      */
     setPreTriggerPercent(text: string) {
         const raw = parseInt(text, 10) || 0;
-        this.trigger = { ...this.trigger, preTriggerPercent: Math.min(95, Math.max(0, raw)) };
+        this.updateTrigger({ preTriggerPercent: Math.min(95, Math.max(0, raw)) });
     }
 }

@@ -67,4 +67,13 @@ describe('channelUnitInfo', () => {
         expect(channelUnitInfo(null, 1).unit).toBe('V');
         expect(channelUnitInfo(settings, 1).calibrated).toBe(false);
     });
+    it('falls back to the unit entry of an older calibration and warns when there is none', () => {
+        const older = {
+            channels_enabled: [7, 4],
+            measurement_units: ['kPa', 'V'],
+            calibrations: { '7': { type: 'linear' as const, a: 2, b: 0 }, '4': { type: 'linear' as const, a: 3, b: 0 } }
+        };
+        expect(channelUnitInfo(older, 7).unit).toBe('kPa');
+        expect(channelUnitInfo(older, 4).warning).toContain('no unit');
+    });
 });

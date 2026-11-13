@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from "svelte";
+    import type { PlotTrace } from "$lib/plot/channel";
     import { lowerBound, upperBound, type DataPoint } from "$lib/plot/stream";
     import {
         computeValueRange,
@@ -13,8 +14,8 @@
     
     /** Component props. See the `@component` block below for each one. */
     interface Props {
-        /** Live buffer of samples for this channel. */
-        data: DataPoint[];
+        /** What to draw: the live snapshot over a window, or a trigger capture. */
+        trace: PlotTrace;
         /** Unit of the plotted values, for the y axis, badges and threshold. */
         unit: string;
         /**
@@ -22,28 +23,8 @@
          * latest sample are then shown next to Latest.
          */
         calibrated?: boolean;
-        /** Width of the continuous time axis, in seconds. */
-        timeWindow: number;
-        /** Whether a trigger has fired. */
-        isTriggered: boolean;
-        /** Time the trigger fired, Unix epoch ms. `0` means none. */
-        triggerTime: number;
-        /** `continuous` scrolls with the live buffer; `frozen` shows the captured trigger window. */
-        mode: 'continuous' | 'frozen';
-        /** Samples captured around the trigger, shown instead of `data` in frozen mode. */
-        frozenData?: DataPoint[];
-        /** Seconds shown before the trigger in frozen mode. */
-        frozenPreWindowSec?: number;
-        /** Seconds shown after the trigger in frozen mode. */
-        frozenPostWindowSec?: number;
-        /** True while post-trigger samples are still being collected. */
-        frozenCollecting?: boolean;
-        /** Draws the trigger threshold line and its level label. */
-        showTriggerThreshold?: boolean;
-        /** Trigger level, in `unit`. */
-        triggerThreshold?: number;
-        /** Shows the PREBUFFERING badge. */
-        prebuffering?: boolean;
+        /** Trigger level, in `unit`: draws its line and label. Omitted outside trigger modes. */
+        triggerLevel?: number;
         /** Fits the y axis to the data when true; otherwise uses `yMin`/`yMax`. */
         yAutoScale?: boolean;
         /** Lower y limit when `yAutoScale` is false. */
@@ -59,20 +40,10 @@
     }
     
     let {
-        data,
+        trace,
         unit,
         calibrated = false,
-        timeWindow,
-        isTriggered,
-        triggerTime,
-        mode,
-        frozenData,
-        frozenPreWindowSec = timeWindow,
-        frozenPostWindowSec = timeWindow,
-        frozenCollecting = false,
-        showTriggerThreshold = false,
-        triggerThreshold,
-        prebuffering = false,
+        triggerLevel,
         yAutoScale = true,
         yMin = -1,
         yMax = 1,
@@ -80,6 +51,11 @@
         invertY = false,
         tag = ""
     }: Props = $props();
+
+    /** The capture being shown, or `null` for the live trace. */
+    const capture = $derived(trace.kind === 'capture' ? trace.capture : null);
+    /** The samples being shown. */
+    const points = $derived(trace.kind === 'capture' ? trace.capture.data : trace.data);
     
     let canvas: HTMLCanvasElement;
     /** 2D context, scaled by `devicePixelRatio` so drawing uses CSS pixels. Plain `let`, not reactive. */
@@ -112,7 +88,7 @@
      * closer, as long as their labels do not overlap (see `fitTimeTicks`).
      */
     const MIN_TIME_TICK_SPACING = 70;
-    /** Running min/max of every value seen in continuous autoscale. Only grows until reset. */
+    /** Running min/max of every value seen in live autoscale. Only grows until reset. */
     let stickyAutoExtrema: { min: number; max: number } | null = null;
     /** `tag` the extrema were collected for; a change resets them. */
     let lastTag = '';
@@ -279,10 +255,10 @@
      *
      * - `yAutoScale` off: `yMin`/`yMax` (falling back to -1 and 1), with `high` forced
      *   above `low`.
-     * - Frozen mode: the extrema of `points`, the whole capture so far. While the capture
+     * - A capture: the extrema of `points`, the whole capture so far. While the capture
      *   is collecting the range can widen as samples arrive, so every captured sample is
      *   inside the axis.
-     * - Continuous mode: the union of `points` and every earlier call, kept in
+     * - Live: the union of `points` and every earlier call, kept in
      *   `stickyAutoExtrema`, so the axis grows but does not shrink or jitter.
      *
      * Autoscaled ranges go through {@link normalizeAutoDisplayRange}.
@@ -290,7 +266,7 @@
      * @param points - Samples the range should cover.
      * @returns `{ low, high }` in `unit`, or `null` if autoscaling has no data yet.
      *
-     * @remarks Side effect: in continuous autoscale this widens `stickyAutoExtrema`.
+     * @remarks Side effect: in live autoscale this widens `stickyAutoExtrema`.
      */
     function getDisplayRange(points: DataPoint[]): { low: number; high: number } | null {
         if (!yAutoScale) {
@@ -300,10 +276,10 @@
             return { low, high };
         }
 
-        if (mode === 'frozen') {
-            const frozenExtrema = computeValueRange(points);
-            if (!frozenExtrema) return null;
-            const { low, high } = normalizeAutoDisplayRange(frozenExtrema);
+        if (capture) {
+            const captureExtrema = computeValueRange(points);
+            if (!captureExtrema) return null;
+            const { low, high } = normalizeAutoDisplayRange(captureExtrema);
             return { low, high };
         }
 
@@ -344,45 +320,28 @@
     }
 
     /**
-     * Returns the frozen-mode window around the trigger, in seconds.
-     *
-     * @returns `pre` and `post` seconds, each at least 0.01. Missing or zero props
-     *   become 0.01.
+     * Returns the time range the x axis shows, in seconds on the axis: `[-windowSec, 0]`
+     * for the live trace (0 is the newest sample), `[-pre, +post]` for a capture (0 is
+     * the trigger), with the capture's own windows.
      */
-    function getFrozenWindow() {
-        const pre = Math.max(0.01, frozenPreWindowSec || 0.01);
-        const post = Math.max(0.01, frozenPostWindowSec || 0.01);
-        return { pre, post };
+    function getTimeAxisRange(): { start: number; end: number } {
+        return trace.kind === 'capture'
+            ? { start: -trace.capture.preWindowSec, end: trace.capture.postWindowSec }
+            : { start: -trace.windowSec, end: 0 };
     }
 
     /**
-     * Converts a time offset to a canvas x coordinate inside the plot area.
+     * Converts a time on the axis to a canvas x coordinate inside the plot area.
      *
-     * The meaning of `timeSincePoint` depends on the mode:
-     * - Frozen and triggered: seconds relative to the trigger (negative before it).
-     *   `-pre` maps to the left edge and `+post` to the right, or mirrored with `invertX`.
-     * - Otherwise: seconds before the reference time (the sample's age). Age 0 maps to
-     *   the right edge and `timeWindow` to the left, or mirrored with `invertX`.
-     *
-     * @param timeSincePoint - Offset in seconds, as described above.
-     * @returns X in CSS pixels. Not clamped to the plot area.
+     * @param axisTime - Seconds from the axis zero (negative before it); see
+     *   {@link getTimeAxisRange}.
+     * @returns X in CSS pixels: the range start at the left edge and its end at the
+     *   right, or mirrored with `invertX`. Not clamped to the plot area.
      */
-    function mapTimeToX(timeSincePoint: number): number {
-        const width = plotWidth - margin.left - margin.right;
-        if (mode === 'frozen' && isTriggered) {
-            const { pre, post } = getFrozenWindow();
-            // Shift [-pre, +post] to [0, pre + post], then scale to [0, 1].
-            const normalizedTime = (timeSincePoint + pre) / (pre + post);
-            return invertX
-                ? (plotWidth - margin.right) - normalizedTime * width
-                : margin.left + normalizedTime * width;
-        }
-
-        // Age 0 (newest) sits at the right edge by default; older samples move left.
-        const normalizedTime = timeSincePoint / timeWindow;
-        return invertX
-            ? margin.left + normalizedTime * width
-            : (plotWidth - margin.right) - normalizedTime * width;
+    function mapTimeToX(axisTime: number): number {
+        const { start, end } = getTimeAxisRange();
+        const offset = ((axisTime - start) / (end - start)) * (plotWidth - margin.left - margin.right);
+        return invertX ? (plotWidth - margin.right) - offset : margin.left + offset;
     }
 
     /**
@@ -424,19 +383,6 @@
     }
 
     /**
-     * Returns the time range the x axis shows, in seconds on the axis: `[-timeWindow, 0]`
-     * in continuous mode (0 is the newest sample), `[-pre, +post]` in frozen mode (0 is
-     * the trigger).
-     */
-    function getTimeAxisRange(): { start: number; end: number } {
-        if (mode === 'frozen' && isTriggered) {
-            const { pre, post } = getFrozenWindow();
-            return { start: -pre, end: post };
-        }
-        return { start: -timeWindow, end: 0 };
-    }
-
-    /**
      * Returns the time ticks of this frame: round steps (1, 2 or 5 times a power of
      * ten) anchored at 0, about {@link MIN_TIME_TICK_SPACING} px apart; on a narrow plot
      * closer, down to what the measured labels need (at least four ticks where they
@@ -456,10 +402,8 @@
             return w;
         };
         const axis = fitTimeTicks(start, end, width, measure, { preferredSpacingPx: MIN_TIME_TICK_SPACING });
-        const frozen = mode === 'frozen' && isTriggered;
         const ticks = axis.values.map((value) => ({
-            // Continuous mode maps a sample's age; an axis value of -2 s is age 2 s.
-            x: mapTimeToX(frozen ? value : -value),
+            x: mapTimeToX(value),
             label: formatTimeTick(value, axis.step, axis.unit)
         }));
         return { ticks, unit: axis.unit };
@@ -503,7 +447,7 @@
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
         ctx.font = TITLE_FONT;
-        const timeTitle = mode === 'frozen' && isTriggered ? 'Time from trigger' : 'Time';
+        const timeTitle = capture ? 'Time from trigger' : 'Time';
         ctx.fillText(`${timeTitle} (${timeUnit})`, margin.left + (plotWidth - margin.left - margin.right) / 2, plotHeight - 5);
         
         ctx.save();
@@ -514,56 +458,33 @@
         ctx.restore();
     }
     
-    /**
-     * Draws a dashed red vertical line at the trigger time.
-     *
-     * In frozen mode the trigger is always at offset 0. In continuous mode its x
-     * position moves left as the reference time advances. Skipped when not triggered,
-     * when `triggerTime` is 0, or when the line falls outside the plot area.
-     */
+    /** Draws a dashed red vertical line at the trigger (0 s) of a capture. */
     function drawTriggerLine() {
-        if (!ctx || !isTriggered || triggerTime === 0) return;
-        
-        let x: number;
-        
-        if (mode === 'frozen') {
-            x = mapTimeToX(0);
-        } else {
-            const referenceTime = getContinuousReferenceTime(getDisplayData());
-            const timeSinceTrigger = (referenceTime - triggerTime) / 1000;
-            x = mapTimeToX(timeSinceTrigger);
-        }
-        
-        if (x >= margin.left && x <= plotWidth - margin.right) {
-            ctx.strokeStyle = 'rgba(239, 68, 68, 0.8)';
-            ctx.lineWidth = 2;
-            ctx.setLineDash([5, 5]);
-            ctx.beginPath();
-            ctx.moveTo(x, margin.top);
-            ctx.lineTo(x, plotHeight - margin.bottom);
-            ctx.stroke();
-            ctx.setLineDash([]);
-        }
+        if (!ctx || !capture) return;
+        const x = mapTimeToX(0);
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.8)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(x, margin.top);
+        ctx.lineTo(x, plotHeight - margin.bottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
     }
 
     /**
-     * Draws a dashed amber horizontal line at `triggerThreshold`. Its level is labelled
+     * Draws a dashed amber horizontal line at `triggerLevel`. Its value is labelled
      * once, in the top margin, by `render` (see {@link drawThresholdLabel}).
      *
-     * Skipped unless `showTriggerThreshold` is set and the threshold is a number inside
-     * the current y range.
+     * Skipped unless the level is a number inside the current y range.
      *
      * @param range - Y range of this frame, from {@link getDisplayRange}.
      */
     function drawThresholdLine(range: { low: number; high: number } | null) {
-        if (!ctx || !showTriggerThreshold || typeof triggerThreshold !== 'number' || Number.isNaN(triggerThreshold)) {
-            return;
-        }
+        if (!ctx || !range || typeof triggerLevel !== 'number' || Number.isNaN(triggerLevel)) return;
+        if (triggerLevel < range.low || triggerLevel > range.high) return;
 
-        if (!range) return;
-        if (triggerThreshold < range.low || triggerThreshold > range.high) return;
-
-        const y = mapValueToY(triggerThreshold, range);
+        const y = mapValueToY(triggerLevel, range);
         ctx.strokeStyle = 'rgba(255, 193, 7, 0.9)';
         ctx.lineWidth = 1.5;
         ctx.setLineDash([4, 4]);
@@ -572,7 +493,6 @@
         ctx.lineTo(plotWidth - margin.right, y);
         ctx.stroke();
         ctx.setLineDash([]);
-
     }
 
     /**
@@ -635,84 +555,31 @@
     }
 
     /**
-     * Stacks status badges in the top right corner of the plot area: the `tag` (such as
-     * FILTERED), PREBUFFERING, and
-     * FROZEN or COLLECTING (frozen mode after a trigger). The trigger level has its own
-     * label in the top margin.
-     */
-    function drawCanvasBadges() {
-        if (!ctx) return;
-
-        let top = margin.top + 6;
-        const right = plotWidth - margin.right - 6;
-
-
-        if (tag) {
-            drawBadge(tag, right, top, 'rgba(34, 197, 94, 0.18)', 'rgba(34, 197, 94, 0.8)');
-            top += 22;
-        }
-
-        if (prebuffering) {
-            drawBadge('PREBUFFERING', right, top, 'rgba(59, 130, 246, 0.18)', 'rgba(59, 130, 246, 0.8)');
-            top += 22;
-        }
-
-        if (mode === 'frozen' && isTriggered) {
-            drawBadge(frozenCollecting ? 'COLLECTING' : 'FROZEN', right, top, 'rgba(255, 193, 7, 0.18)', 'rgba(255, 193, 7, 0.8)');
-        }
-    }
-
-    /**
-     * Returns the time, in Unix epoch ms, that sits at the "0 s" edge in continuous mode.
+     * Returns the time, in Unix epoch ms, at 0 s on the time axis.
      *
-     * This is the newest sample's own time, so the time axis is sample time from the
-     * box and does not depend on the browser clock or on network delay (the lag badge
-     * shows that). The plot is redrawn when new samples arrive, so the trace moves in
-     * steps of one message.
+     * For a capture this is the trigger. For the live trace it is the newest sample's
+     * own time, so the time axis is sample time from the box and does not depend on the
+     * browser clock or on network delay (the lag badge shows that). The plot is redrawn
+     * when new samples arrive, so the trace moves in steps of one message.
      *
-     * @param dataToPlot - Samples sorted by time; the last one is the newest.
-     * @returns Reference time in Unix epoch ms, or `Date.now()` with no samples.
+     * @returns Zero time in Unix epoch ms, or `Date.now()` with no samples.
      */
-    function getContinuousReferenceTime(dataToPlot: DataPoint[]): number {
-        const latestTimestamp = dataToPlot[dataToPlot.length - 1]?.timestamp;
-        if (typeof latestTimestamp !== 'number' || !Number.isFinite(latestTimestamp)) {
-            return Date.now();
-        }
-        return latestTimestamp;
-    }
-
-    /**
-     * Returns the samples being shown: `frozenData` in frozen mode when set, else `data`.
-     */
-    function getDisplayData(): DataPoint[] {
-        return mode === 'frozen' && frozenData ? frozenData : data;
+    function getZeroTime(): number {
+        if (capture) return capture.triggerTime;
+        const latestTimestamp = points[points.length - 1]?.timestamp;
+        return typeof latestTimestamp === 'number' && Number.isFinite(latestTimestamp) ? latestTimestamp : Date.now();
     }
 
     /**
      * Returns the sample at the plot's "t = 0" position, used for the source clock and
      * lag badges under the plot.
      *
-     * @param points - Samples being shown.
-     * @returns In frozen mode after a trigger, the sample closest to `triggerTime`;
-     *   otherwise the last sample. `null` for an empty list.
+     * @returns For a capture, the sample that fired the trigger; otherwise the last
+     *   sample. `null` when there are no samples.
      */
-    function getZeroTimePoint(points: DataPoint[]): DataPoint | null {
-        if (!points || points.length === 0) return null;
-        if (!(mode === 'frozen' && isTriggered && triggerTime > 0)) {
-            return points[points.length - 1];
-        }
-
-        let nearest = points[0];
-        let nearestDelta = Math.abs(points[0].timestamp - triggerTime);
-        for (let i = 1; i < points.length; i++) {
-            const candidate = points[i];
-            const delta = Math.abs(candidate.timestamp - triggerTime);
-            if (delta < nearestDelta) {
-                nearest = candidate;
-                nearestDelta = delta;
-            }
-        }
-        return nearest;
+    function getZeroTimePoint(): DataPoint | null {
+        const index = capture ? lowerBound(points, capture.triggerTime) : points.length - 1;
+        return points[index] ?? points[points.length - 1] ?? null;
     }
 
     /**
@@ -743,24 +610,16 @@
     /**
      * Returns the samples that fall inside the visible time window.
      *
-     * Frozen mode after a trigger keeps `[triggerTime - pre, triggerTime + post]`, which
-     * is exactly the capture. Otherwise keeps the `timeWindow` seconds ending at
-     * `referenceTime`, plus the nearest sample outside each edge so the line runs to the
-     * border (where the canvas clips it).
+     * A capture is exactly its window. The live trace keeps the `windowSec` seconds
+     * ending at the newest sample, plus the nearest sample outside each edge so the line
+     * runs to the border (where the canvas clips it).
      *
-     * @param dataToPlot - Samples sorted by time.
-     * @param referenceTime - Right edge of the continuous window, Unix epoch ms.
-     * @returns A new array.
+     * @returns The capture's samples, or a new array.
      */
-    function getVisiblePoints(dataToPlot: DataPoint[], referenceTime: number): DataPoint[] {
-        if (dataToPlot.length === 0) return dataToPlot;
-
-        if (mode === 'frozen' && isTriggered) {
-            const { pre, post } = getFrozenWindow();
-            return selectTimeWindow(dataToPlot, triggerTime - pre * 1000, triggerTime + post * 1000);
-        }
-
-        return selectTimeWindow(dataToPlot, referenceTime - timeWindow * 1000, referenceTime, true);
+    function getVisiblePoints(): DataPoint[] {
+        if (trace.kind === 'capture' || points.length === 0) return points;
+        const zeroTime = getZeroTime();
+        return selectTimeWindow(points, zeroTime - trace.windowSec * 1000, zeroTime, true);
     }
 
     /**
@@ -768,27 +627,16 @@
      * {@link getVisiblePoints} uses, without the neighbors past each edge and without
      * gap markers). Counts in place over the window's index range, without copying it.
      *
-     * @param dataToPlot - Samples being shown, sorted by time.
      * @returns Number of samples on screen.
      */
-    function countVisibleSamples(dataToPlot: DataPoint[]): number {
-        if (dataToPlot.length === 0) return 0;
-        let start: number;
-        let end: number;
-        if (mode === 'frozen' && isTriggered) {
-            const { pre, post } = getFrozenWindow();
-            start = triggerTime - pre * 1000;
-            end = triggerTime + post * 1000;
-        } else {
-            const referenceTime = getContinuousReferenceTime(dataToPlot);
-            start = referenceTime - timeWindow * 1000;
-            end = referenceTime;
-        }
-        // Same bounds as `selectTimeWindow(dataToPlot, start, end)`.
-        const to = upperBound(dataToPlot, end);
+    function countVisibleSamples(): number {
+        const zeroTime = getZeroTime();
+        const { start, end } = getTimeAxisRange();
+        // Same bounds as `selectTimeWindow(points, start, end)`.
+        const to = upperBound(points, zeroTime + end * 1000);
         let count = 0;
-        for (let i = lowerBound(dataToPlot, start); i < to; i++) {
-            if (Number.isFinite(dataToPlot[i].value)) count++;
+        for (let i = lowerBound(points, zeroTime + start * 1000); i < to; i++) {
+            if (Number.isFinite(points[i].value)) count++;
         }
         return count;
     }
@@ -804,13 +652,13 @@
      *
      * @param visibleData - Samples to draw, sorted by time (see {@link getVisiblePoints}).
      * @param range - Y range of this frame.
-     * @param referenceTime - Right edge of the continuous window, Unix epoch ms.
+     * @param zeroTime - Time at 0 s on the axis, Unix epoch ms (see {@link getZeroTime}).
      * @param color - CSS stroke color.
      */
     function drawDataLine(
         visibleData: DataPoint[],
         range: { low: number; high: number },
-        referenceTime: number,
+        zeroTime: number,
         color: string
     ) {
         if (!ctx || visibleData.length < 1) return;
@@ -860,10 +708,7 @@
                 continue;
             }
 
-            const timeSincePoint = mode === 'frozen' && isTriggered
-                ? (point.timestamp - triggerTime) / 1000
-                : (referenceTime - point.timestamp) / 1000;
-            const x = mapTimeToX(timeSincePoint);
+            const x = mapTimeToX((point.timestamp - zeroTime) / 1000);
             const y = mapValueToY(point.value, range);
 
             const nonMonotonicTime = Number.isFinite(previousTimestamp) && point.timestamp <= previousTimestamp;
@@ -881,8 +726,8 @@
     }
     
     /**
-     * Redraws the whole canvas: background, grid, axes, trace, threshold line, trigger
-     * line, labels and badges, or "No Data Available" when there are no samples.
+     * Redraws the whole canvas: background, grid, axes, trace, level line, trigger
+     * line, labels and the `tag` badge, or "No Data Available" when there are no samples.
      * Does nothing until the canvas and context exist.
      */
     function render() {
@@ -897,12 +742,9 @@
         ctx.fillStyle = 'rgba(0, 0, 0, 0.1)';
         ctx.fillRect(0, 0, plotWidth, plotHeight);
         
-        const dataToPlot = getDisplayData();
-
         // One y range per frame, from the samples actually drawn, shared by the trace,
         // the threshold line and the labels so they always agree.
-        const referenceTime = getContinuousReferenceTime(dataToPlot);
-        const visibleData = getVisiblePoints(dataToPlot, referenceTime);
+        const visibleData = getVisiblePoints();
         const range = getDisplayRange(visibleData);
         lastYRange = range;
 
@@ -916,14 +758,14 @@
 
         // Draw data
         if (range && visibleData.length > 0) {
-            drawDataLine(visibleData, range, referenceTime, TRACE_COLOR);
+            drawDataLine(visibleData, range, getZeroTime(), TRACE_COLOR);
         }
 
         drawThresholdLine(range);
         // The trigger level is labelled once, in the top margin, even when the line is
         // outside the y range.
-        if (showTriggerThreshold && typeof triggerThreshold === 'number' && Number.isFinite(triggerThreshold)) {
-            drawThresholdLabel(`Trig level ${triggerThreshold.toFixed(3)} ${unit}`);
+        if (typeof triggerLevel === 'number' && Number.isFinite(triggerLevel)) {
+            drawThresholdLabel(`Trig level ${triggerLevel.toFixed(3)} ${unit}`);
         }
         
         // Draw trigger line
@@ -932,10 +774,12 @@
         // Draw labels
         drawLabels(timeTicks, timeUnit, valueLabels);
 
-        drawCanvasBadges();
+        if (tag) {
+            drawBadge(tag, plotWidth - margin.right - 6, margin.top + 6, 'rgba(34, 197, 94, 0.18)', 'rgba(34, 197, 94, 0.8)');
+        }
         
         // Draw "No Data" message if no data
-        if (dataToPlot.length === 0) {
+        if (points.length === 0) {
             ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
             ctx.font = '16px Inter, system-ui, sans-serif';
             ctx.textAlign = 'center';
@@ -984,18 +828,7 @@
     });
     
     /**
-     * Schedules a redraw when `data`, `mode` or `frozenData` change. In frozen mode it
-     * waits until `frozenData` is set.
-     */
-    $effect(() => {
-        if (ctx && data) {
-            if (mode === 'frozen' && !frozenData) return;
-            scheduleRender();
-        }
-    });
-
-    /**
-     * Resets the continuous autoscale extrema when autoscale is turned off or the live
+     * Resets the live autoscale extrema when autoscale is turned off or the live
      * buffer is cleared, so the axis can shrink again, then schedules a redraw.
      */
     $effect(() => {
@@ -1006,21 +839,19 @@
         }
         if (!yAutoScale) {
             stickyAutoExtrema = null;
-        } else if (mode !== 'frozen' && data.length === 0) {
+        } else if (trace.kind === 'live' && trace.data.length === 0) {
             stickyAutoExtrema = null;
         }
         scheduleRender();
     });
 
     /**
-     * Redraws when any display setting changes, so axis, window and badge changes show
-     * at once rather than with the next batch of data.
+     * Redraws when the trace or any display setting changes, so axis, window and badge
+     * changes show at once rather than with the next batch of data.
      */
     $effect(() => {
         // Bare reads register these props as dependencies.
-        timeWindow; unit; isTriggered; triggerTime; frozenPreWindowSec; frozenPostWindowSec;
-        frozenCollecting; showTriggerThreshold; triggerThreshold; prebuffering;
-        yMin; yMax; invertX; invertY; tag;
+        trace; unit; triggerLevel; yMin; yMax; invertX; invertY; tag;
         scheduleRender();
     });
 </script>
@@ -1031,48 +862,38 @@ Live line plot of one LabJack channel, drawn on a `<canvas>`. Used by the plot p
 `/labjacks/plots/[asset_number]`, which subscribes to the channel, calibrates the
 samples and passes them in. This component does no NATS I/O.
 
-Modes:
-- `continuous`: the x axis shows the last `timeWindow` seconds, newest at the right
-  (left with `invertX`). The right edge is the newest sample's own time (sample time,
-  not the browser clock).
-- `frozen`: after a trigger, shows `frozenData` from `frozenPreWindowSec` before to
-  `frozenPostWindowSec` after `triggerTime`, with the trigger at 0 s. With autoscale,
+What it draws (`trace`):
+- `live`: the x axis shows the last `windowSec` seconds, newest at the right (left with
+  `invertX`). The right edge is the newest sample's own time (sample time, not the
+  browser clock).
+- `capture`: a trigger capture, from its `preWindowSec` before to its `postWindowSec`
+  after the trigger, with the trigger at 0 s and a dashed line there. With autoscale,
   the y range covers every captured sample, so it can widen while the capture is
-  collecting. Badges read COLLECTING while post-trigger samples are still arriving,
-  then FROZEN.
+  collecting.
 
 Rendering: redraws are batched to one per animation frame. Each frame keeps only
 samples inside the window, sorts them if needed, and downsamples to a min/max pair per
 pixel column so spikes stay visible at any sample rate. The path breaks at every `NaN`
 value (missing sample or stream gap) and is clipped to the plot area. With autoscale the y axis snaps to round 1/2/5 grid
-steps and only widens in continuous mode until autoscale is turned off or `data` is
-emptied. Below the canvas: sample count, source clock and lag at t = 0 (the newest
-sample, or the one nearest the trigger when frozen; lag is hidden while a capture is
-held), the number of samples inside the visible window, and the latest value.
+steps and only widens for the live trace until autoscale is turned off or its data is
+emptied. Below the canvas: the number of samples inside the visible window, source
+clock and lag at t = 0 (the newest sample, or the trigger sample of a capture; lag is
+hidden for a capture), and the latest value.
 
 Props:
-- `data: DataPoint[]`: live samples. `timestamp` is Unix epoch ms; `sourceTimestamp`
-  and `receivedAt` (both epoch ms, optional) feed the source clock and lag badges.
+- `trace: PlotTrace`: `{ kind: 'live', data, windowSec }` or `{ kind: 'capture', capture }`.
+  A sample's `timestamp` is Unix epoch ms; `sourceTimestamp` and `receivedAt` (both
+  epoch ms, optional) feed the source clock and lag badges.
 - `unit: string`: unit of the plotted values, for the value axis, threshold and badges.
 - `calibrated?: boolean`: the values are calibrated; shows the latest raw volts next
   to Latest. Default `false`.
-- `timeWindow: number`: continuous window width, seconds.
-- `isTriggered: boolean`: a trigger has fired.
-- `triggerTime: number`: trigger time, Unix epoch ms; `0` means none.
-- `mode: 'continuous' | 'frozen'`: see above.
-- `frozenData?: DataPoint[]`: samples around the trigger, shown in frozen mode.
-- `frozenPreWindowSec?: number`: seconds before the trigger. Default `timeWindow`.
-- `frozenPostWindowSec?: number`: seconds after the trigger. Default `timeWindow`.
-- `frozenCollecting?: boolean`: shows COLLECTING instead of FROZEN. Default `false`.
-- `showTriggerThreshold?: boolean`: draws the threshold line and a `Trig level` label in
-  the top margin.
-  Default `false`.
-- `triggerThreshold?: number`: trigger level, in `unit`. No default.
-- `prebuffering?: boolean`: shows the PREBUFFERING badge. Default `false`.
+- `triggerLevel?: number`: trigger level, in `unit`; draws the level line and a
+  `Trig level` label in the top margin. No default.
 - `yAutoScale?: boolean`: fit the y axis to the data. Default `true`.
 - `yMin?: number`, `yMax?: number`: fixed y limits when autoscale is off. Defaults
   `-1` and `1`.
 - `invertX?: boolean`, `invertY?: boolean`: mirror an axis. Default `false`.
+- `tag?: string`: badge naming what is plotted, such as `FILTERED`. Default `""`.
 
 Events: none. The component only reads its props.
 -->
@@ -1086,17 +907,16 @@ Events: none. The component only reads its props.
 </div>
 
 <div class="mt-3 text-sm text-base-content/70 flex-shrink-0">
-    {#if (mode === 'continuous' && data.length > 0) || (mode === 'frozen' && frozenData && frozenData.length > 0)}
-        {@const plotData = getDisplayData()}
-        {@const zeroPoint = getZeroTimePoint(plotData)}
-        {@const latestPoint = latestFinitePoint(plotData)}
+    {#if points.length > 0}
+        {@const zeroPoint = getZeroTimePoint()}
+        {@const latestPoint = latestFinitePoint(points)}
         {@const zeroSourceTimestamp = (typeof zeroPoint?.sourceTimestamp === 'number' && Number.isFinite(zeroPoint.sourceTimestamp)) ? zeroPoint.sourceTimestamp : null}
         {@const lagReferenceTimestamp = (typeof zeroPoint?.receivedAt === 'number' && Number.isFinite(zeroPoint.receivedAt)) ? zeroPoint.receivedAt : zeroPoint?.timestamp}
         {@const zeroLagMs = zeroSourceTimestamp !== null && typeof lagReferenceTimestamp === 'number' ? Math.max(0, lagReferenceTimestamp - zeroSourceTimestamp) : null}
         <div class="flex justify-between items-center gap-2 flex-wrap">
             <div class="flex items-center gap-2 flex-wrap">
                 <span class="badge badge-outline badge-sm" title="Samples inside the visible time window">
-                    Data Points: {countVisibleSamples(plotData)}
+                    Data Points: {countVisibleSamples()}
                 </span>
                 {#if zeroSourceTimestamp !== null}
                     <span class="badge badge-secondary badge-sm">
@@ -1105,8 +925,8 @@ Events: none. The component only reads its props.
                 {/if}
             </div>
             <div class="flex items-center gap-2 flex-wrap justify-end">
-                <!-- Lag is meaningful only for live data, not a held capture. -->
-                {#if zeroLagMs !== null && !(mode === 'frozen' && isTriggered)}
+                <!-- Lag is meaningful only for live data, not a capture. -->
+                {#if zeroLagMs !== null && !capture}
                     <span class="badge badge-accent badge-sm">
                         Lag: {formatLag(zeroLagMs)}
                     </span>
@@ -1121,19 +941,8 @@ Events: none. The component only reads its props.
                 {/if}
             </div>
         </div>
-        {#if mode === 'frozen' && isTriggered}
-            <div class="text-xs text-warning mt-2 flex items-center">
-                <svg class="w-3 h-3 mr-1" fill="currentColor" viewBox="0 0 20 20">
-                    <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clip-rule="evenodd"/>
-                </svg>
-                Frozen at: {new Date(triggerTime).toLocaleTimeString()}
-            </div>
-        {:else}
-            <!-- Empty space to maintain consistent height -->
-            <div class="h-5"></div>
-        {/if}
     {:else}
-        <!-- Empty space to maintain consistent height when no data -->
+        <!-- Same badges as above, so the height does not change when data arrives. -->
         <div class="flex justify-between items-center">
             <span class="badge badge-outline badge-sm">
                 Data Points: 0
@@ -1142,6 +951,5 @@ Events: none. The component only reads its props.
                 Latest: -- {unit}
             </span>
         </div>
-        <div class="h-5"></div>
     {/if}
 </div>

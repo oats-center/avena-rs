@@ -8,14 +8,14 @@
  * @module
  */
 import type { DataPoint } from './stream';
-import { getTriggerWindows, type TriggerCapture, type TriggerSettings } from './trigger';
+import type { Acquisition, TriggerCapture, TriggerSettings } from './trigger';
 
 /**
  * Plot mode of one channel.
  *
- * `free_run` scrolls continuously. `trigger_normal` freezes a capture on each threshold
- * crossing and re-arms after the post-trigger window. `trigger_single` keeps the first
- * capture until the user presses Re-arm.
+ * `free_run` scrolls continuously. `trigger_normal` shows a capture of each level
+ * crossing and looks for the next one once the capture window has passed.
+ * `trigger_single` keeps the first capture until the user presses Arm.
  */
 export type ChannelPlotMode = 'free_run' | 'trigger_normal' | 'trigger_single';
 
@@ -27,7 +27,7 @@ export interface AxisSettings {
     yMin: number;
     /** Upper Y limit when `autoY` is false. Kept above `yMin` by `applyAxisLimitInput`. */
     yMax: number;
-    /** Width of the X axis in seconds. Above 0. */
+    /** Width of the X axis, and of a trigger capture, in seconds. Above 0. */
     xWindowSec: number;
     /** Mirrors the X axis. */
     invertX: boolean;
@@ -122,19 +122,15 @@ export function defaultAxisSettings(autoTimeWindowSec: number): AxisSettings {
 }
 
 /**
- * Trigger settings a channel starts with: a rising edge at 0, 40 % pre-trigger and a
- * post-trigger window equal to the automatic X window.
- *
- * @param autoTimeWindowSec - Automatic X window, seconds.
+ * Trigger settings a channel starts with: a rising edge at 0, 40 % of the window
+ * before the trigger and automatic hysteresis.
  */
-export function defaultTriggerSettings(autoTimeWindowSec: number): TriggerSettings {
-    return {
-        type: 'rising',
-        threshold: 0,
-        preTriggerPercent: 40,
-        postTriggerWindowSec: autoTimeWindowSec
-    };
-}
+export const DEFAULT_TRIGGER_SETTINGS: TriggerSettings = {
+    type: 'rising',
+    level: 0,
+    preTriggerPercent: 40,
+    hysteresis: null
+};
 
 /**
  * Tells whether a mode uses the trigger.
@@ -209,124 +205,70 @@ export function togglePlotSelection(
 /**
  * Returns the number of samples each live buffer keeps.
  *
- * The window is the largest of: twice the automatic X window, twice each channel's X
- * window (at least 0.1 s), and each channel's pre plus post trigger window. It is
- * multiplied by the scan rate, plus 10 % and one read of headroom: the actual scan
- * rate can be slightly above the configured one, and gap markers take a slot each.
- * Without it a trigger capture could find the start of its pre-trigger window already
- * trimmed.
+ * The window is the larger of twice the automatic X window and twice each channel's X
+ * window (at least 0.1 s); a trigger capture is one X window long. It is multiplied by
+ * the scan rate, plus 10 % and one read of headroom: the actual scan rate can be
+ * slightly above the configured one, and gap markers take a slot each.
  *
  * @param scanRateHz - Configured scan rate.
  * @param scansPerRead - Configured scans per read; values below 1 count as 1.
  * @param autoTimeWindowSec - Automatic X window, seconds.
- * @param channels - Axis and trigger settings of every channel.
+ * @param channels - Axis settings of every channel.
  */
 export function requiredBufferPoints(
     scanRateHz: number,
     scansPerRead: number,
     autoTimeWindowSec: number,
-    channels: Iterable<{ axis: AxisSettings; trigger: TriggerSettings }>
+    channels: Iterable<{ axis: AxisSettings }>
 ): number {
     let requiredSeconds = autoTimeWindowSec * 2;
-    for (const { axis, trigger } of channels) {
+    for (const { axis } of channels) {
         requiredSeconds = Math.max(requiredSeconds, Math.max(0.1, axis.xWindowSec) * 2);
-        const windows = getTriggerWindows(trigger);
-        requiredSeconds = Math.max(requiredSeconds, windows.preWindowSec + windows.postWindowSec);
     }
     const perRead = Math.max(1, scansPerRead || 1);
     return Math.ceil(scanRateHz * requiredSeconds * 1.1) + perRead;
 }
 
 /**
- * Returns how much of a channel's live buffer the plot snapshot keeps, in ms.
- *
- * The X window times {@link SNAPSHOT_OVERSCAN_FACTOR}, at least 0.25 s. In the trigger
- * modes at least the pre-trigger window plus 0.25 s.
+ * Returns how much of a channel's live buffer the plot snapshot keeps, in ms: the X
+ * window times {@link SNAPSHOT_OVERSCAN_FACTOR}, at least 0.25 s.
  *
  * @param xWindowSec - The channel's X window, seconds.
- * @param mode - The channel's plot mode.
- * @param trigger - The channel's trigger settings.
  */
-export function snapshotKeepMs(xWindowSec: number, mode: ChannelPlotMode, trigger: TriggerSettings | undefined): number {
-    let keepSeconds = Math.max(0.25, xWindowSec * SNAPSHOT_OVERSCAN_FACTOR);
-    if (isTriggerMode(mode) && trigger) {
-        const windows = getTriggerWindows(trigger);
-        keepSeconds = Math.max(keepSeconds, windows.preWindowSec + 0.25);
-    }
-    return keepSeconds * 1000;
-}
-
-/** Data and trigger props of one channel's `RealTimePlot`, from {@link plotConfigFor}. */
-export interface PlotConfig {
-    mode: 'frozen' | 'continuous';
-    data: DataPoint[];
-    frozenData: DataPoint[] | undefined;
-    isTriggered: boolean;
-    /** Unix ms, 0 when not triggered. */
-    triggerTime: number;
-    frozenPreWindowSec: number;
-    frozenPostWindowSec: number;
-    frozenCollecting: boolean;
+export function snapshotKeepMs(xWindowSec: number): number {
+    return Math.max(0.25, xWindowSec * SNAPSHOT_OVERSCAN_FACTOR) * 1000;
 }
 
 /**
- * Builds the data and trigger props for one channel's `RealTimePlot`.
- *
- * In a trigger mode with a capture it returns mode `"frozen"` with the capture as
- * `frozenData` and its own pre and post windows; `frozenCollecting` is true while the
- * capture is still filling. Otherwise mode `"continuous"` with the windows of the
- * current trigger settings.
- *
- * @param mode - The channel's plot mode.
- * @param liveData - The channel's live snapshot.
- * @param capture - The channel's trigger capture, if any.
- * @param trigger - The channel's trigger settings.
+ * What one channel's `RealTimePlot` draws: the live snapshot scrolling through a
+ * window, or a trigger capture with the trigger at 0 s.
  */
-export function plotConfigFor(
-    mode: ChannelPlotMode,
-    liveData: DataPoint[],
-    capture: TriggerCapture | null | undefined,
-    trigger: TriggerSettings | undefined
-): PlotConfig {
-    if (isTriggerMode(mode) && capture) {
-        return {
-            mode: 'frozen',
-            data: liveData,
-            frozenData: capture.data,
-            isTriggered: true,
-            triggerTime: capture.triggerTime,
-            frozenPreWindowSec: capture.preWindowSec,
-            frozenPostWindowSec: capture.postWindowSec,
-            frozenCollecting: !capture.complete
-        };
-    }
-
-    const { preWindowSec, postWindowSec } = getTriggerWindows(trigger);
-    return {
-        mode: 'continuous',
-        data: liveData,
-        frozenData: undefined,
-        isTriggered: false,
-        triggerTime: 0,
-        frozenPreWindowSec: preWindowSec,
-        frozenPostWindowSec: postWindowSec,
-        frozenCollecting: false
-    };
-}
+export type PlotTrace =
+    | { kind: 'live'; data: DataPoint[]; windowSec: number }
+    | { kind: 'capture'; capture: TriggerCapture };
 
 /**
  * Text of a channel's status badge.
  *
  * @param mode - The channel's plot mode.
- * @param prebufferReady - The buffer spans the pre-trigger window.
- * @param triggered - A capture is held.
- * @returns `Running`, `Pre-buffering`, `Triggered` or `Armed`.
+ * @param acquisition - The channel's acquisition state.
+ * @returns `Running` in free run. In a trigger mode `Pre-buffering` or `Waiting`
+ *   without a capture, `Collecting` while one fills, and for a complete one `Holding`
+ *   in single-shot (stopped until armed) or `Triggered` in normal (still looking).
  */
-export function channelStatusLabel(mode: ChannelPlotMode, prebufferReady: boolean, triggered: boolean): string {
-    if (mode === 'free_run') return 'Running';
-    if (!prebufferReady) return 'Pre-buffering';
-    if (triggered) return 'Triggered';
-    return 'Armed';
+export function channelStatusLabel(mode: ChannelPlotMode, acquisition: Acquisition): string {
+    switch (acquisition.kind) {
+        case 'running':
+            return 'Running';
+        case 'prebuffering':
+            return 'Pre-buffering';
+        case 'armed':
+            return 'Waiting';
+        case 'collecting':
+            return 'Collecting';
+        case 'holding':
+            return mode === 'trigger_single' ? 'Holding' : 'Triggered';
+    }
 }
 
 /**

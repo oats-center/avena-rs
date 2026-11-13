@@ -1,5 +1,11 @@
 /**
- * Trigger detection and capture for the live plot.
+ * Trigger detection, capture and the acquisition state machine of the live plot.
+ *
+ * A channel's {@link Acquisition} is `running` in free run. In a trigger mode it is
+ * `prebuffering` until the buffer spans the pre-trigger window, then `armed`; a
+ * crossing starts a capture (`collecting`) that becomes `holding` once complete. In
+ * single-shot mode `holding` stops until the user arms again; in normal mode the
+ * capture stays on screen while the trigger keeps looking for the next crossing.
  *
  * A capture holds exactly the buffered samples with `triggerTime - pre <= t <=
  * triggerTime + post`. It starts from the live buffer when the trigger fires and grows
@@ -7,8 +13,8 @@
  * then it is complete and nothing more is added. Samples are sorted by time (see
  * `stream.ts`), so the window is found by binary search.
  *
- * `NaN` points (missing samples and gap markers) never fire a trigger, and a crossing
- * is judged against the last present sample before it.
+ * The edge detector has hysteresis (see {@link findTriggerCrossing}); its state is
+ * carried from batch to batch in {@link EdgeState}.
  *
  * @module
  */
@@ -18,19 +24,36 @@ import { lowerBound, upperBound, type DataPoint } from './stream';
 export interface TriggerSettings {
     /** Edge that fires the trigger. */
     type: 'rising' | 'falling';
-    /** Level compared with calibrated values, in the channel's unit. */
-    threshold: number;
-    /** Share of the capture window before the trigger, percent, 0 to 95. */
+    /** Level compared with the plotted values, in the channel's unit. */
+    level: number;
+    /** Position of the trigger in the capture window, percent from its start, 0 to 95. */
     preTriggerPercent: number;
-    /** Length of the capture after the trigger, seconds. */
-    postTriggerWindowSec: number;
+    /** Hysteresis band in the channel's unit, or `null` for 1 % of the signal span. */
+    hysteresis: number | null;
+}
+
+/** Smallest automatic hysteresis band, so a flat signal still gets one. */
+export const MIN_HYSTERESIS = 1e-9;
+
+/** What the detector needs for one batch, resolved from the settings by {@link triggerRule}. */
+export interface TriggerRule {
+    type: 'rising' | 'falling';
+    level: number;
+    /** Hysteresis band, 0 or more. */
+    hysteresis: number;
+    /** Capture window before the trigger, seconds. */
+    preWindowSec: number;
+    /** Capture window after the trigger, seconds. */
+    postWindowSec: number;
+    /** A longer time between two present samples counts as a gap, ms. */
+    maxGapMs: number;
 }
 
 /** One trigger capture. */
 export interface TriggerCapture {
     /** Samples in `[startTime, endTime]`, sorted by time. */
     data: DataPoint[];
-    /** Time of the first sample past the threshold, Unix ms. */
+    /** Time of the sample that fired the trigger, Unix ms. */
     triggerTime: number;
     /** `triggerTime - preWindowSec`, Unix ms. */
     startTime: number;
@@ -44,80 +67,134 @@ export interface TriggerCapture {
     complete: boolean;
 }
 
-/**
- * Converts trigger settings into pre and post window lengths.
- *
- * The post window is at least 0.01 s. The pre-trigger percent is clamped to 0 to 95 and
- * taken as a share of the whole window, so `pre = post * p / (1 - p)`.
- *
- * @param settings - Trigger settings, or `undefined` for the minimums.
- * @returns `preWindowSec` and `postWindowSec`, seconds.
- */
-export function getTriggerWindows(settings: TriggerSettings | undefined) {
-    const postWindowSec = Math.max(0.01, settings?.postTriggerWindowSec || 0.01);
-    const preFraction = Math.min(0.95, Math.max(0, (settings?.preTriggerPercent || 0) / 100));
-    const preWindowSec = postWindowSec * (preFraction / (1 - preFraction));
-    return { preWindowSec, postWindowSec };
+/** Acquisition state of one channel; see the module description. */
+export type Acquisition =
+    | { kind: 'running' }
+    | { kind: 'prebuffering' }
+    | { kind: 'armed' }
+    | { kind: 'collecting'; capture: TriggerCapture }
+    | { kind: 'holding'; capture: TriggerCapture };
+
+/** The free-run state. */
+export const RUNNING: Acquisition = { kind: 'running' };
+const PREBUFFERING: Acquisition = { kind: 'prebuffering' };
+const ARMED: Acquisition = { kind: 'armed' };
+
+/** Edge detector state carried across batches. */
+export interface EdgeState {
+    /**
+     * The signal has been on the far side of the hysteresis band since the last
+     * trigger, arming or gap, so the next sample past the level fires.
+     */
+    primed: boolean;
+    /** Time of the last present sample, Unix ms. */
+    lastTime: number;
+    /** Holdoff: crossings at or before this time (Unix ms) do not fire. */
+    notBefore: number;
 }
 
+/** Detector state after arming or a timeline reset: not primed, no holdoff. */
+export const FRESH_EDGE: EdgeState = {
+    primed: false,
+    lastTime: Number.NEGATIVE_INFINITY,
+    notBefore: Number.NEGATIVE_INFINITY
+};
+
 /**
- * Tells whether a buffer spans the pre-trigger window.
+ * Resolves trigger settings into the rule the detector uses.
  *
- * @param data - Points sorted by time.
+ * The capture window is the channel's X window: the trigger position (clamped to 0 to
+ * 95 %) is the share of it before the trigger, the rest follows the trigger. The
+ * hysteresis is the setting when given, else 1 % of `span`, at least
+ * {@link MIN_HYSTERESIS}.
+ *
  * @param settings - Trigger settings.
- * @returns `true` when the newest point is at least `preWindowSec` after the oldest.
+ * @param windowSec - Total capture window (the X window), seconds.
+ * @param span - Size of the signal or of the fixed Y range, for the automatic hysteresis.
+ * @param maxGapMs - Longest time between two samples that is not a gap, ms.
  */
-export function hasRequiredPreBuffer(data: DataPoint[], settings: TriggerSettings): boolean {
-    if (data.length < 2) return false;
-    const { preWindowSec } = getTriggerWindows(settings);
-    return data[data.length - 1].timestamp - data[0].timestamp >= preWindowSec * 1000;
+export function triggerRule(
+    settings: TriggerSettings,
+    windowSec: number,
+    span: number,
+    maxGapMs: number = Number.POSITIVE_INFINITY
+): TriggerRule {
+    const preFraction = Math.min(0.95, Math.max(0, (settings.preTriggerPercent || 0) / 100));
+    return {
+        type: settings.type,
+        level: settings.level,
+        hysteresis: settings.hysteresis ?? Math.max(MIN_HYSTERESIS, 0.01 * span),
+        preWindowSec: windowSec * preFraction,
+        postWindowSec: windowSec * (1 - preFraction),
+        maxGapMs
+    };
 }
 
 /**
- * Finds the first threshold crossing at or after `fromIndex`.
- *
- * Rising fires when the previous present value is at or below the threshold and the
- * current one is above it; falling is the mirror. A crossing counts only if it is after
- * `notBefore` and the buffer already holds the full pre-trigger window before it.
+ * Returns the state of a trigger that has no capture.
  *
  * @param buffer - Live buffer, sorted by time.
- * @param fromIndex - First index that may fire.
- * @param settings - Trigger settings.
- * @param notBefore - Crossings at or before this time (Unix ms) are ignored.
- * @returns Index of the crossing sample, or -1.
+ * @param rule - Trigger rule.
+ * @returns `armed` when the buffer spans the pre-trigger window, else `prebuffering`.
+ */
+export function waitingState(buffer: DataPoint[], rule: TriggerRule): Acquisition {
+    const spanned =
+        buffer.length > 0 &&
+        buffer[buffer.length - 1].timestamp - buffer[0].timestamp >= rule.preWindowSec * 1000;
+    return spanned ? ARMED : PREBUFFERING;
+}
+
+/**
+ * Finds the first trigger crossing at or after `fromIndex`.
+ *
+ * Rising: a sample at or below `level - hysteresis` primes the detector; once primed,
+ * the first sample above `level` fires and un-primes it. Falling is the mirror (at or
+ * above `level + hysteresis`, then below `level`). So noise around the level fires at
+ * most once per excursion through the band, a signal that is already past the level
+ * when the trigger is armed must come back first, and a sample exactly at the level
+ * never fires.
+ *
+ * A `NaN` point (missing sample or gap marker) and a gap longer than `maxGapMs`
+ * un-prime the detector: a level change that was not observed is not a crossing. A
+ * crossing in the holdoff (`edge.notBefore`) or before the buffer holds the full
+ * pre-trigger window is used up without firing.
+ *
+ * @param buffer - Live buffer, sorted by time.
+ * @param fromIndex - First index not yet seen by the detector.
+ * @param rule - Trigger rule.
+ * @param edge - Detector state before `fromIndex`.
+ * @returns Index of the crossing sample, or -1, and the detector state after it (after
+ *   the whole buffer when there is none).
  */
 export function findTriggerCrossing(
     buffer: DataPoint[],
     fromIndex: number,
-    settings: TriggerSettings,
-    notBefore: number = Number.NEGATIVE_INFINITY
-): number {
-    if (buffer.length === 0) return -1;
-    const threshold = settings.threshold;
-    const preMs = getTriggerWindows(settings).preWindowSec * 1000;
-    const oldest = buffer[0].timestamp;
-
-    let previous: number | null = null;
-    for (let i = Math.max(0, fromIndex) - 1; i >= 0; i--) {
-        if (Number.isFinite(buffer[i].value)) {
-            previous = buffer[i].value;
-            break;
-        }
-    }
-
+    rule: TriggerRule,
+    edge: EdgeState
+): { index: number; edge: EdgeState } {
+    const rising = rule.type === 'rising';
+    const preMs = rule.preWindowSec * 1000;
+    let { primed, lastTime } = edge;
+    let index = -1;
     for (let i = Math.max(0, fromIndex); i < buffer.length; i++) {
-        const point = buffer[i];
-        if (!Number.isFinite(point.value)) continue;
-        if (previous !== null && point.timestamp > notBefore && point.timestamp - preMs >= oldest) {
-            const crossed =
-                settings.type === 'rising'
-                    ? previous <= threshold && point.value > threshold
-                    : previous >= threshold && point.value < threshold;
-            if (crossed) return i;
+        const { timestamp, value } = buffer[i];
+        if (!Number.isFinite(value)) {
+            primed = false;
+            continue;
         }
-        previous = point.value;
+        if (timestamp - lastTime > rule.maxGapMs) primed = false;
+        lastTime = timestamp;
+        if (rising ? value <= rule.level - rule.hysteresis : value >= rule.level + rule.hysteresis) {
+            primed = true;
+        } else if (primed && (rising ? value > rule.level : value < rule.level)) {
+            primed = false;
+            if (timestamp > edge.notBefore && timestamp - preMs >= buffer[0].timestamp) {
+                index = i;
+                break;
+            }
+        }
     }
-    return -1;
+    return { index, edge: { primed, lastTime, notBefore: edge.notBefore } };
 }
 
 /**
@@ -125,7 +202,7 @@ export function findTriggerCrossing(
  *
  * @param buffer - Live buffer, sorted by time.
  * @param triggerTime - Time of the crossing sample, Unix ms.
- * @param windows - Pre and post windows, seconds.
+ * @param windows - Pre and post windows, seconds (a {@link TriggerRule} fits).
  * @returns The capture, complete if the buffer already reaches the window end.
  */
 export function startCapture(
@@ -178,51 +255,55 @@ export function extendCapture(capture: TriggerCapture, chunk: DataPoint[]): Trig
 /**
  * Advances one channel's trigger after a new batch was appended to its live buffer.
  *
- * An open capture takes the batch's samples up to its window end; if the buffer was
- * reset (the timeline jumped back) it is closed as it is. A capture is held while it is
- * collecting, and in single-shot mode until the user re-arms. Otherwise the new samples
- * are searched for a crossing after the end of the previous capture (with the full
- * pre-trigger window buffered), and a crossing starts a new capture from the buffer. In
- * normal mode a capture that completes within the same batch is followed by a search
- * for the next crossing, so the last one found is returned.
+ * A capture that is collecting takes the batch's samples up to its window end and
+ * becomes `holding` when complete. In single-shot mode nothing else happens while there
+ * is a capture. Otherwise the new samples go through the edge detector, and each
+ * crossing after the previous capture's window starts a new capture from the buffer, so
+ * with several crossings in one batch the last one is returned.
  *
- * @param capture - Current capture, or `null` when none was taken since arming.
+ * A reset (the timeline jumped back) clears the detector, including the holdoff, which
+ * was a time on the old timeline, and discards a capture that was still collecting,
+ * since its samples will never arrive. A complete capture stays.
+ *
+ * @param state - Acquisition (not `running`) and detector state before the batch.
  * @param singleShot - `true` for single-shot mode, `false` for normal mode.
- * @param settings - Trigger settings.
+ * @param rule - Trigger rule.
  * @param buffer - Live buffer, sorted by time, already including the batch.
  * @param chunkStartIndex - Index in `buffer` of the batch's first point.
  * @param reset - The buffer was emptied before this batch.
  * @param chunk - Points just appended.
- * @returns The capture to show: `capture` itself when unchanged, a new object when it
- *   changed, or `null` when there is none.
+ * @returns The state after the batch; `acquisition` is the same object when unchanged.
  */
 export function advanceTrigger(
-    capture: TriggerCapture | null,
+    state: { acquisition: Acquisition; edge: EdgeState },
     singleShot: boolean,
-    settings: TriggerSettings,
+    rule: TriggerRule,
     buffer: DataPoint[],
     chunkStartIndex: number,
     reset: boolean,
     chunk: DataPoint[]
-): TriggerCapture | null {
-    let current = capture;
-    if (current && !current.complete) {
-        current = reset ? { ...current, complete: true } : extendCapture(current, chunk);
+): { acquisition: Acquisition; edge: EdgeState } {
+    let { acquisition, edge } = state;
+    if (reset) {
+        edge = FRESH_EDGE;
+        if (acquisition.kind === 'collecting') acquisition = PREBUFFERING;
+    } else if (acquisition.kind === 'collecting') {
+        const capture = extendCapture(acquisition.capture, chunk);
+        if (capture !== acquisition.capture) {
+            acquisition = { kind: capture.complete ? 'holding' : 'collecting', capture };
+        }
     }
 
-    const holding = current !== null && (!current.complete || singleShot);
-    if (holding) return current;
-
-    const windows = getTriggerWindows(settings);
     let from = chunkStartIndex;
-    let notBefore = current && !reset ? current.endTime : Number.NEGATIVE_INFINITY;
-    while (from < buffer.length) {
-        const index = findTriggerCrossing(buffer, from, settings, notBefore);
-        if (index < 0) break;
-        current = startCapture(buffer, buffer[index].timestamp, windows);
-        if (!current.complete || singleShot) break;
-        notBefore = current.endTime;
-        from = index + 1;
+    while (!(singleShot && 'capture' in acquisition)) {
+        const hit = findTriggerCrossing(buffer, from, rule, edge);
+        edge = hit.edge;
+        if (hit.index < 0) break;
+        const capture = startCapture(buffer, buffer[hit.index].timestamp, rule);
+        edge = { ...edge, notBefore: capture.endTime };
+        acquisition = { kind: capture.complete ? 'holding' : 'collecting', capture };
+        from = hit.index + 1;
     }
-    return current;
+    if (!('capture' in acquisition)) acquisition = waitingState(buffer, rule);
+    return { acquisition, edge };
 }

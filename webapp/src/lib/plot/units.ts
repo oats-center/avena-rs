@@ -9,7 +9,8 @@
  *
  * @module
  */
-import { normalizeCalibration, RAW_UNIT, resolveCalibrationUnit, type CalibrationSpec } from '../calibration';
+import { RAW_UNIT, resolveCalibrationUnit, type CalibrationSpec } from '../calibration';
+import { channelsOf, type ChannelFields } from '../labjack-config';
 
 /** Unit description of one channel, from {@link describeChannelUnit}. */
 export interface ChannelUnitInfo {
@@ -62,24 +63,16 @@ export function describeChannelUnit(
     return { unit, calibrated: true, tag: `calibrated → ${unit}` };
 }
 
-/** Fields of `sensor_settings` that describe a channel's unit. */
-export interface ChannelUnitSource {
-    channels_enabled: number[];
-    measurement_units: string[];
-    calibrations?: Record<string, Partial<CalibrationSpec>>;
-}
-
 /**
- * Describes the unit of one channel of a config, from its calibration and its
- * `measurement_units` entry (see {@link describeChannelUnit}).
+ * Describes the unit of one channel of a config, from its row in `channelsOf` (see
+ * {@link describeChannelUnit}).
  *
  * @param settings - `sensor_settings` of the config, or `null` before it loads.
  * @param channel - LabJack channel number.
- * @returns The unit description. Raw volts before the config loads.
+ * @returns The unit description. Raw volts before the config loads and for a channel
+ *   that is not enabled.
  */
-export function channelUnitInfo(settings: ChannelUnitSource | null | undefined, channel: number): ChannelUnitInfo {
-    const calibration = normalizeCalibration(settings?.calibrations?.[String(channel)]);
-    const index = settings?.channels_enabled.indexOf(channel) ?? -1;
-    const measurementUnit = index >= 0 ? settings?.measurement_units[index] : undefined;
-    return describeChannelUnit(calibration, measurementUnit);
+export function channelUnitInfo(settings: ChannelFields | null | undefined, channel: number): ChannelUnitInfo {
+    const row = settings ? channelsOf(settings).find((candidate) => candidate.channel === channel) : undefined;
+    return describeChannelUnit(row?.calibration ?? { type: 'identity' }, row?.unit);
 }

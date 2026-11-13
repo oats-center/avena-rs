@@ -1,7 +1,7 @@
 <script lang="ts">
     import RealTimePlot from "$lib/components/RealTimePlot.svelte";
     import { seedManualYLimits, type AxisLimits } from "$lib/plot/axis";
-    import { channelStatusLabel, isTriggerMode, plotConfigFor, type ChannelPlotMode } from "$lib/plot/channel";
+    import { channelStatusLabel, isTriggerMode, type ChannelPlotMode, type PlotTrace } from "$lib/plot/channel";
     import type { ChannelView } from "$lib/plot/channel-view.svelte";
     import type { ChannelUnitInfo } from "$lib/plot/units";
 
@@ -14,7 +14,7 @@
         /** Unit of the plotted values and whether they are calibrated. */
         unitInfo: ChannelUnitInfo;
         /**
-         * Called after a change that alters what the plot shows (mode, axis, re-arm),
+         * Called after a change that alters what the plot shows (mode, axis, arm),
          * so the page copies a fresh snapshot on the next frame.
          */
         onchange: () => void;
@@ -26,7 +26,12 @@
     let plot = $state<ReturnType<typeof RealTimePlot> | undefined>();
 
     const channel = $derived(view.channel);
-    const plotConfig = $derived(plotConfigFor(view.mode, view.liveData, view.capture, view.trigger));
+    /** The capture while there is one, else the live snapshot over the X window. */
+    const trace = $derived<PlotTrace>(
+        "capture" in view.acquisition
+            ? { kind: "capture", capture: view.acquisition.capture }
+            : { kind: "live", data: view.liveData, windowSec: view.axis.xWindowSec }
+    );
     const triggerMode = $derived(isTriggerMode(view.mode));
 
     /** Caption above a field. */
@@ -71,17 +76,6 @@
         view.setShowFiltered(show);
         onchange();
     }
-
-    /**
-     * Applies a typed trigger number; a rejected value is put back into the input.
-     *
-     * @param field - Setting being edited.
-     * @param input - The input element.
-     */
-    function commitTriggerNumber(field: "threshold" | "postTriggerWindowSec", input: HTMLInputElement) {
-        const restore = view.commitTriggerNumber(field, input.value);
-        if (restore !== null) input.value = restore;
-    }
 </script>
 
 <!--
@@ -108,7 +102,7 @@ component only edits it.
                     {unitInfo.tag}
                 </div>
                 <span class="badge badge-info badge-sm">
-                    {channelStatusLabel(view.mode, view.prebufferReady, view.triggered)}
+                    {channelStatusLabel(view.mode, view.acquisition)}
                 </span>
                 {#if view.filter}
                     <!-- Filtered / Raw view switch; not saved to the config. -->
@@ -127,9 +121,9 @@ component only edits it.
                         >Raw</button>
                     </div>
                 {/if}
-                {#if view.triggered}
+                {#if trace.kind === "capture"}
                     <span class="text-xs text-success">
-                        Triggered at {new Date(view.triggerTime).toLocaleTimeString()}
+                        Triggered at {new Date(trace.capture.triggerTime).toLocaleTimeString()}
                     </span>
                 {/if}
             </div>
@@ -274,8 +268,9 @@ component only edits it.
 
         {#if triggerMode}
             <!--
-                Trigger controls, shown only in trigger modes. The threshold is compared with
-                the plotted (calibrated) values, so it is in the channel's unit, not always volts.
+                Trigger controls, shown only in trigger modes. The level is compared with the
+                plotted (calibrated) values, so it is in the channel's unit, not always volts.
+                The X window is the capture width; the position places the trigger inside it.
             -->
             <div class="mb-4 flex flex-wrap items-end gap-x-6 gap-y-3 rounded-lg bg-base-200 p-4">
                 <label class="flex w-36 flex-col gap-1">
@@ -295,22 +290,23 @@ component only edits it.
                     </select>
                 </label>
                 <label class="flex w-28 flex-col gap-1">
-                    <span class={fieldLabel}>Threshold ({unitInfo.unit})</span>
+                    <span class={fieldLabel}>Level ({unitInfo.unit})</span>
                     <input
-                        id="trigger-threshold-{channel}"
+                        id="trigger-level-{channel}"
                         type="number"
                         step="0.01"
-                        value={view.trigger.threshold}
+                        value={view.trigger.level}
                         onchange={(e) => {
                             if (e.target instanceof HTMLInputElement) {
-                                commitTriggerNumber("threshold", e.target);
+                                const restore = view.commitTriggerLevel(e.target.value);
+                                if (restore !== null) e.target.value = restore;
                             }
                         }}
                         class="input input-bordered input-warning w-full"
                     />
                 </label>
                 <label class="flex w-32 flex-col gap-1">
-                    <span class={fieldLabel}>Pre-Trigger (%)</span>
+                    <span class={fieldLabel}>Position (%)</span>
                     <input
                         id="trigger-pre-{channel}"
                         type="number"
@@ -326,51 +322,27 @@ component only edits it.
                         class="input input-bordered input-warning w-full"
                     />
                 </label>
-                <label class="flex w-32 flex-col gap-1">
-                    <span class={fieldLabel}>Post Window (s)</span>
-                    <input
-                        id="trigger-post-{channel}"
-                        type="number"
-                        min="0.01"
-                        step="0.1"
-                        value={view.trigger.postTriggerWindowSec}
-                        onchange={(e) => {
-                            if (e.target instanceof HTMLInputElement) {
-                                commitTriggerNumber("postTriggerWindowSec", e.target);
-                            }
+                {#if view.mode === "trigger_single"}
+                    <button
+                        class="btn btn-outline btn-warning"
+                        onclick={() => {
+                            view.arm();
+                            onchange();
                         }}
-                        class="input input-bordered input-warning w-full"
-                    />
-                </label>
-                <button
-                    class="btn btn-outline btn-warning"
-                    onclick={() => {
-                        view.clearTrigger();
-                        onchange();
-                    }}
-                >
-                    Re-arm
-                </button>
+                    >
+                        Arm
+                    </button>
+                {/if}
             </div>
         {/if}
 
         <div>
             <RealTimePlot
                 bind:this={plot}
-                data={plotConfig.data}
+                {trace}
                 unit={unitInfo.unit}
                 calibrated={unitInfo.calibrated}
-                timeWindow={view.axis.xWindowSec}
-                isTriggered={plotConfig.isTriggered}
-                triggerTime={plotConfig.triggerTime}
-                mode={plotConfig.mode}
-                frozenData={plotConfig.frozenData}
-                frozenPreWindowSec={plotConfig.frozenPreWindowSec}
-                frozenPostWindowSec={plotConfig.frozenPostWindowSec}
-                frozenCollecting={plotConfig.frozenCollecting}
-                showTriggerThreshold={triggerMode}
-                triggerThreshold={view.trigger.threshold}
-                prebuffering={triggerMode && !view.triggered && !view.prebufferReady}
+                triggerLevel={triggerMode ? view.trigger.level : undefined}
                 yAutoScale={view.axis.autoY}
                 yMin={view.axis.yMin}
                 yMax={view.axis.yMax}

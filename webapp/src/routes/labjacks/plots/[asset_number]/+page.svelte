@@ -36,7 +36,6 @@
     } from "$lib/plot/connection";
     import {
         deriveAutoTimeWindowSec,
-        isTriggerMode,
         pickInitialPlotChannels,
         plotChannelLimit,
         requiredBufferPoints,
@@ -53,7 +52,6 @@
         snapshotNewest,
         type DataPoint
     } from "$lib/plot/stream";
-    import { advanceTrigger, hasRequiredPreBuffer } from "$lib/plot/trigger";
 
     /**
      * Messages taken from one channel's queue at a time. Channels take turns, so one
@@ -272,7 +270,7 @@
     function snapshotLiveChannelData(view: ChannelView): DataPoint[] {
         const data = view.live.buffer;
         if (data.length === 0) return [];
-        return snapshotNewest(data, snapshotKeepMs(view.axis.xWindowSec, view.mode, view.trigger));
+        return snapshotNewest(data, snapshotKeepMs(view.axis.xWindowSec));
     }
 
     /**
@@ -392,7 +390,7 @@
                 calibrationSpec,
                 maxDataPoints,
                 (chunkStartIndex, reset, chunk) => {
-                    handleNewChunk(view, liveChannel.buffer, chunkStartIndex, reset, chunk);
+                    view.onChunk(chunkStartIndex, reset, chunk);
                 },
                 DECODE_BATCH_MESSAGES,
                 view.filter
@@ -588,8 +586,8 @@
      * Resets per-channel state for the loaded config.
      *
      * Every enabled channel gets a new `ChannelView`: empty buffers, free-run mode, auto
-     * Y with limits -1 to 1, the automatic X window, and a rising trigger at 0 with 40 %
-     * pre-trigger and a post-trigger window equal to the automatic X window. Pending
+     * Y with limits -1 to 1, the automatic X window, and a rising trigger at 0 placed
+     * 40 % into the window. Pending
      * messages are dropped. The plot selection is kept where possible (see
      * `pickInitialPlotChannels`).
      */
@@ -723,77 +721,6 @@
         channelViews.get(channel)?.resetStream();
         scanQueue.clearChannel(channel);
         markUiSnapshotDirty();
-    }
-
-    /**
-     * Runs the trigger logic after a batch was appended to a channel's live buffer.
-     *
-     * In a trigger mode it calls {@link processTriggerMode}; in free run it marks the
-     * pre-buffer as ready.
-     *
-     * @param view - The channel.
-     * @param buffer - The channel's live buffer, already including `chunk`.
-     * @param chunkStartIndex - Index in `buffer` of the chunk's first point.
-     * @param reset - The buffer was emptied before this chunk (timeline jumped back).
-     * @param chunk - Points just appended, oldest first.
-     */
-    function handleNewChunk(
-        view: ChannelView,
-        buffer: DataPoint[],
-        chunkStartIndex: number,
-        reset: boolean,
-        chunk: DataPoint[]
-    ) {
-        if (isTriggerMode(view.mode)) {
-            processTriggerMode(view, buffer, chunkStartIndex, reset, chunk);
-        } else if (!view.prebufferReady) {
-            view.prebufferReady = true;
-        }
-    }
-
-    /**
-     * Advances the trigger state of one channel after a new batch.
-     *
-     * Updates the pre-buffer flag, then lets `advanceTrigger` (`$lib/plot/trigger`) extend
-     * the open capture or look for the next crossing. A capture holds exactly the
-     * samples in `[trigger - pre, trigger + post]`. In `trigger_normal` the last capture
-     * stays on screen until the next trigger replaces it; in `trigger_single` it is held
-     * until Re-arm.
-     *
-     * @param view - The channel, in `trigger_normal` or `trigger_single`.
-     * @param buffer - The channel's live buffer, already including the batch.
-     * @param chunkStartIndex - Index in `buffer` of the batch's first point.
-     * @param reset - The buffer was emptied before this batch.
-     * @param chunk - Points just appended.
-     */
-    function processTriggerMode(
-        view: ChannelView,
-        buffer: DataPoint[],
-        chunkStartIndex: number,
-        reset: boolean,
-        chunk: DataPoint[]
-    ) {
-        const settings = view.trigger;
-        const prebufferReady = hasRequiredPreBuffer(buffer, settings);
-        if (view.prebufferReady !== prebufferReady) {
-            view.prebufferReady = prebufferReady;
-        }
-
-        const previous = view.capture;
-        const capture = advanceTrigger(
-            previous,
-            view.mode === "trigger_single",
-            settings,
-            buffer,
-            chunkStartIndex,
-            reset,
-            chunk
-        );
-
-        if (capture && capture !== previous) {
-            view.setCapture(capture);
-            markUiSnapshotDirty();
-        }
     }
 
     /**

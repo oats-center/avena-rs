@@ -1,51 +1,56 @@
 <script lang="ts">
     import { onMount, onDestroy } from "svelte";
     import { connect, getKeys, getKeyValues, updateConfig, deleteKey } from "$lib/nats.svelte";
-    import { normalizeCalibration, resolveCalibrationUnit, RAW_UNIT } from "$lib/calibration";
+    import { RAW_UNIT } from "$lib/calibration";
     import { planConfigSave } from "$lib/plot/config-key";
     import LabJackConfigModal from "$lib/components/LabJackConfigModal.svelte";
     import {
+        channelsOf,
+        newLabJackConfig,
         normalizeLabJackConfig,
-        sanitizeLabJackConfig,
         type LabJackConfig
     } from "$lib/labjack-config";
+
+    /** Where the first load (or a retry) stands. Cards and "Add" exist only in `ready`. */
+    type Load =
+        | { s: "loading" }
+        | { s: "needLogin" }
+        | { s: "failed"; message: string }
+        | { s: "ready" };
+
+    /** What the modal is doing. `key` is the KV key the edited config was loaded from. */
+    type Editor =
+        | { s: "closed" }
+        | { s: "adding"; draft: LabJackConfig }
+        | { s: "editing"; key: string; original: LabJackConfig };
     
     /**
      * Configs shown as cards, keyed by their KV key in `avenabox`. Replaced, not mutated,
      * on change.
      */
     let labjacks = $state<Map<string, LabJackConfig>>(new Map());
-    let loading = $state<boolean>(true);
-    let error = $state<string>("");
-    let showModal = $state<boolean>(false);
+    let load = $state<Load>({ s: "loading" });
+    let editor = $state<Editor>({ s: "closed" });
+    /** Why the last save failed; shown inside the open modal. */
+    let saveError = $state<string>("");
     /**
-     * Config passed to the modal. The modal is shown only while this is set and
-     * `showModal` is true.
+     * A failed delete, or a move whose old key could not be removed; a dismissible alert
+     * above the cards. Never a load failure, so it offers no Retry.
      */
-    let editingConfig = $state<LabJackConfig | null>(null);
-    /** KV key of the config being edited. Empty while adding a new config. */
-    let editingKey = $state<string>("");
-    /**
-     * True when the modal was opened with "Add New LabJack"; the save key is then built
-     * from the config.
-     */
-    let isAddingNew = $state<boolean>(false);
+    let actionError = $state<string>("");
+    /** Config the open modal edits, or `null` while it is closed. */
+    const editorConfig = $derived(
+        editor.s === "adding" ? editor.draft : editor.s === "editing" ? editor.original : null
+    );
+    /** Every loaded config except the one being edited, for the modal's duplicate checks. */
+    const otherConfigs = $derived(
+        Array.from(labjacks).filter(([key]) => editor.s !== "editing" || key !== editor.key).map(([, config]) => config)
+    );
     /**
      * Connection opened by {@link loadLabJacks} and used for KV reads, and for writes and
      * deletes while it is open. Closed before each reload and when the page is destroyed.
      */
     let natsService: any = null;
-    /**
-     * True once {@link loadLabJacks} has connected. Adding a config is disabled until then.
-     */
-    let connected = $state<boolean>(false);
-    /** True when sessionStorage holds no login data; the page then only links to `/`. */
-    let notLoggedIn = $state<boolean>(false);
-    /**
-     * True when sessionStorage holds login data, checked by {@link loadLabJacks}. The
-     * Logout button is shown only then; before the check neither Logout nor Log in shows.
-     */
-    let loggedIn = $state<boolean>(false);
     /** Incremented by each {@link loadLabJacks} call; older calls see they are stale. */
     let loadGeneration = 0;
     /** Set in `onDestroy`, so a load that finishes afterwards closes its connection. */
@@ -64,7 +69,6 @@
     function closeConnection() {
         const service = natsService;
         natsService = null;
-        connected = false;
         if (!service) return;
         try {
             service.connection.close().catch((err: unknown) => console.error("Error closing NATS connection:", err));
@@ -82,8 +86,9 @@
      * in flight at once, so the load costs a few round trips instead of one per key) and
      * parses each one with {@link normalizeLabJackConfig}. A key that fails to read or
      * parse is logged and skipped. Cards keep the listing order.
-     * Replaces {@link labjacks} with the result. Sets `error` when login data is missing,
-     * the connection fails or listing fails; the promise does not reject.
+     * Replaces {@link labjacks} with the result and sets `load` to `ready`, or to
+     * `needLogin` when login data is missing, or to `failed` when the connection or the
+     * listing fails; the promise does not reject.
      *
      * @remarks
      * Also used by the Retry button. Each call first closes the previous connection. If
@@ -93,20 +98,15 @@
     async function loadLabJacks() {
         const generation = ++loadGeneration;
         const superseded = () => generation !== loadGeneration || destroyed;
-        loading = true;
-        error = "";
-        notLoggedIn = false;
+        load = { s: "loading" };
         closeConnection();
         
         try {
             const serverName = sessionStorage.getItem("serverName");
             const credentialsContent = sessionStorage.getItem("credentialsContent");
-            loggedIn = Boolean(serverName && credentialsContent);
             
             if (!serverName || !credentialsContent) {
-                error = "Not logged in. Log in to view and edit LabJack configurations.";
-                notLoggedIn = true;
-                loading = false;
+                load = { s: "needLogin" };
                 return;
             }
             
@@ -116,12 +116,10 @@
                 return;
             }
             if (!service) {
-                error = "Failed to connect to NATS server";
-                loading = false;
+                load = { s: "failed", message: "Failed to connect to NATS server" };
                 return;
             }
             natsService = service;
-            connected = true;
             
             // Get all LabJack config keys from avenabox bucket
             const keys = await getKeys(service, "avenabox", "*.*.*.config");
@@ -143,65 +141,24 @@
             
             if (superseded()) return;
             labjacks = newLabJacks;
+            load = { s: "ready" };
         } catch (err) {
             if (superseded()) return;
             console.error("Error loading LabJacks:", err);
-            error = "Failed to load LabJack configurations";
-        } finally {
-            if (!superseded()) loading = false;
+            load = { s: "failed", message: "Failed to load LabJack configurations" };
         }
     }
 
     /**
-     * Opens the modal to edit an existing config.
+     * Opens or closes the modal, clearing the previous save failure.
      *
-     * @param key - KV key of the config. Saves go back to this key.
-     * @param config - Config to edit. The modal deep-copies it, so edits never reach the
-     *   card's object until they are saved.
+     * @param next - `adding` with a starter config (see `newLabJackConfig`), `editing`
+     *   with the card's key and config (the modal deep-copies it, so edits never reach
+     *   the card's object until they are saved; saves go back to that key), or `closed`.
      */
-    function handleEdit(key: string, config: LabJackConfig) {
-        editingKey = key;
-        editingConfig = { ...config };
-        isAddingNew = false;
-        showModal = true;
-    }
-    
-    /**
-     * Opens the modal with a starter config for a new LabJack.
-     *
-     * The starter config uses site `i69`, subject `avenars`, 1000 Hz, 200 scans per read
-     * and channels 0 to 2.
-     */
-    function handleAddNew() {
-        editingKey = "";
-        editingConfig = {
-            labjack_name: "",
-            asset_number: 0,
-            max_channels: 8,
-            site_id: "i69",
-            box_id: "",
-            source_type: "labjack",
-            source_id: "",
-            nats_subject: "avenars",
-            nats_stream: "labjacks",
-            rotate_secs: 60,
-            sensor_settings: {
-                scans_per_read: 200,
-                scan_rate_hz: 1000,
-                channels_enabled: [0, 1, 2],
-                gains: 1,
-                data_formats: ["voltage", "voltage", "voltage"],
-                measurement_units: ["V", "V", "V"],
-                labjack_on_off: false,
-                calibrations: {
-                    "0": { type: "identity", unit: "V" },
-                    "1": { type: "identity", unit: "V" },
-                    "2": { type: "identity", unit: "V" }
-                }
-            }
-        };
-        isAddingNew = true;
-        showModal = true;
+    function setEditor(next: Editor) {
+        saveError = "";
+        editor = next;
     }
     
     /**
@@ -209,7 +166,7 @@
      *
      * Calls `deleteKey` on this page's connection, or on a short-lived one opened with the
      * sessionStorage credentials when the page has none open. On success the card is
-     * removed from {@link labjacks}; on failure `error` is set.
+     * removed from {@link labjacks}; on failure `actionError` is set.
      *
      * @param key - KV key in `avenabox` to delete.
      */
@@ -219,12 +176,13 @@
             return;
         }
         
+        actionError = "";
         try {
             const serverName = sessionStorage.getItem("serverName");
             const credentialsContent = sessionStorage.getItem("credentialsContent");
             
             if (!serverName || !credentialsContent) {
-                error = "No NATS connection found";
+                actionError = `"${name}" was not deleted: no NATS login found.`;
                 return;
             }
             
@@ -237,18 +195,18 @@
                 newLabJacks.delete(key);
                 labjacks = newLabJacks;
             } else {
-                error = "Failed to delete LabJack configuration";
+                actionError = `Failed to delete LabJack "${name}".`;
             }
         } catch (err) {
             console.error("Error deleting LabJack:", err);
-            error = "Failed to delete LabJack configuration";
+            actionError = `Failed to delete LabJack "${name}".`;
         }
     }
     
     /**
      * Writes a config from the modal to KV and updates the card list.
      *
-     * The config is cleaned with {@link sanitizeLabJackConfig}. The key comes from
+     * The config is cleaned with {@link normalizeLabJackConfig}. The key comes from
      * `planConfigSave`: a new config goes to `<site>.<box>.<source>.config`; an edit that
      * keeps site, box and source stays under the key it was loaded from; an edit that
      * changes any of them moves to the key of the new identity. Saving onto a key that
@@ -256,38 +214,41 @@
      *
      * A move asks for confirmation, writes the new key, and only after that write
      * succeeds deletes the old key, so a failed write never loses the config. If the
-     * delete fails, both keys remain and `error` says so. Edge boxes read the key named
+     * delete fails, both keys remain and `actionError` says so. Edge boxes read the key named
      * in their `CFG_KEY` setting and ignore deletes, so a box keeps running its last
      * config until `CFG_KEY` is changed to the new key.
      *
      * `updateConfig` and `deleteKey` use this page's connection while it is open, and
      * otherwise open their own short-lived ones. On success the modal closes; on failure
-     * `error` is set and the modal stays open.
+     * the modal stays open and shows `saveError`.
      *
      * @param config - Config returned by `LabJackConfigModal`.
      */
     async function handleSave(config: LabJackConfig) {
+        if (editor.s === "closed") return;
+        const editing = editor.s === "editing" ? editor : null;
+        saveError = "";
         try {
             const serverName = sessionStorage.getItem("serverName");
             const credentialsContent = sessionStorage.getItem("credentialsContent");
             
             if (!serverName || !credentialsContent) {
-                error = "No NATS connection found";
+                saveError = "Not saved: no NATS login found. Log in again.";
                 return;
             }
             
-            const sanitizedConfig = sanitizeLabJackConfig(config);
+            const sanitizedConfig = normalizeLabJackConfig(config)!;
             const plan = planConfigSave({
-                isAddingNew,
-                editingKey,
-                original: labjacks.get(editingKey) ?? null,
+                isAddingNew: !editing,
+                editingKey: editing?.key ?? "",
+                original: editing?.original ?? null,
                 updated: sanitizedConfig,
                 existingKeys: labjacks.keys()
             });
             const key = plan.key;
 
             if (plan.conflict) {
-                error = `Not saved: another configuration already uses key "${key}". Change the site, box or source.`;
+                saveError = `Not saved: another configuration already uses key "${key}". Change the site, box or source.`;
                 return;
             }
             if (
@@ -314,46 +275,20 @@
                     if (deleted) {
                         newLabJacks.delete(plan.previousKey);
                     } else {
-                        error = `Saved under "${key}", but the old key "${plan.previousKey}" could not be deleted. Delete it by hand.`;
+                        actionError = `Saved under "${key}", but the old key "${plan.previousKey}" could not be deleted. Delete it by hand.`;
                     }
                 }
                 labjacks = newLabJacks;
-                
-                showModal = false;
-                editingConfig = null;
-                editingKey = "";
-                isAddingNew = false;
+                setEditor({ s: "closed" });
             } else {
-                error = "Failed to save LabJack configuration";
+                saveError = "Failed to save LabJack configuration";
             }
         } catch (err) {
             console.error("Error saving LabJack:", err);
-            error = "Failed to save LabJack configuration";
+            saveError = "Failed to save LabJack configuration";
         }
     }
 
-    /**
-     * Unit a channel's calibrated values are in, for the card's channel list.
-     *
-     * @param config - Config of the card.
-     * @param channel - Channel number.
-     * @param index - Position of the channel in `channels_enabled`.
-     * @returns The calibration's unit (see `resolveCalibrationUnit`), or `V?` for an
-     *   older calibrated channel whose unit was never set.
-     */
-    function channelUnit(config: LabJackConfig, channel: number, index: number): string {
-        const calibration = normalizeCalibration(config.sensor_settings.calibrations?.[String(channel)]);
-        return resolveCalibrationUnit(calibration, config.sensor_settings.measurement_units[index]) ?? `${RAW_UNIT}?`;
-    }
-
-    /** Closes the modal without saving and clears the edit state. */
-    function handleModalClose() {
-        showModal = false;
-        editingConfig = null;
-        editingKey = "";
-        isAddingNew = false;
-    }
-    
     /** Removes the login data from sessionStorage and does a full page load of `/`. */
     function logout() {
         sessionStorage.removeItem("serverName");
@@ -382,8 +317,9 @@ KV bucket `avenabox`:
   is open and otherwise on a short-lived connection of their own.
 
 The page subscribes to no subjects. Editing and adding are done in
-`LabJackConfigModal`, which gets the config, `isAddingNew`, all loaded configs and the
-`onSave` and `onClose` callbacks. The
+`LabJackConfigModal`, which gets the config, `isAddingNew`, the other loaded configs,
+`saveError` and the `onSave` and `onClose` callbacks. A failed or refused save is shown
+inside the modal; a failed delete is a dismissible alert above the cards. The
 plot button on each card is a link to `/labjacks/plots/<asset_number>?key=<kv key>`. The
 Enabled/Disabled badge shows the config's `labjack_on_off` flag, not whether the box is
 running.
@@ -413,7 +349,7 @@ running.
             </div>
         </div>
         <div class="flex-none">
-            {#if loggedIn}
+            {#if load.s === "ready" || load.s === "failed"}
                 <button
                     onclick={logout}
                     class="btn btn-error btn-sm"
@@ -423,7 +359,7 @@ running.
                     </svg>
                     Logout
                 </button>
-            {:else if notLoggedIn}
+            {:else if load.s === "needLogin"}
                 <a href="/" class="btn btn-warning btn-sm">Log in</a>
             {/if}
         </div>
@@ -438,10 +374,10 @@ running.
                 <p class="text-base-content/70">Manage your LabJack devices and sensor settings</p>
             </div>
             <button
-                onclick={handleAddNew}
+                onclick={() => setEditor({ s: "adding", draft: newLabJackConfig() })}
                 class="btn btn-warning"
-                disabled={!connected}
-                title={connected ? undefined : "Connect to NATS to add a LabJack"}
+                disabled={load.s !== "ready"}
+                title={load.s === "ready" ? undefined : "Connect to NATS to add a LabJack"}
             >
                 <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
@@ -450,36 +386,33 @@ running.
             </button>
         </div>
 
-        <!-- Error Message -->
-        {#if error}
-            <div class="alert alert-error mb-6">
-                <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
-                    <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/>
-                </svg>
-                <span>{error}</span>
-                <div class="flex space-x-2">
-                    {#if notLoggedIn}
-                        <a href="/" class="btn btn-sm btn-primary">Go to Login</a>
-                    {:else}
-                        <button
-                            onclick={loadLabJacks}
-                            class="btn btn-sm btn-error"
-                        >
-                            Retry
-                        </button>
-                    {/if}
-                </div>
+        <!-- Failed delete or half-finished move -->
+        {#if actionError}
+            <div class="alert alert-error mb-6" role="alert">
+                <span>{actionError}</span>
+                <button onclick={() => (actionError = "")} class="btn btn-sm btn-ghost">Dismiss</button>
             </div>
         {/if}
 
-        <!-- Loading State -->
-        {#if loading}
+        {#if load.s === "loading"}
             <div class="flex justify-center items-center py-12">
                 <span class="loading loading-spinner loading-lg text-warning"></span>
                 <span class="ml-4 text-lg">Loading LabJack configurations...</span>
             </div>
-        {:else if labjacks.size === 0 && !connected}
-            <!-- Not connected: the error above says why; show no empty state. -->
+        {:else if load.s !== "ready"}
+            <!-- Not logged in, or the load failed -->
+            <div class="alert alert-error mb-6">
+                <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
+                    <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/>
+                </svg>
+                {#if load.s === "needLogin"}
+                    <span>Not logged in. Log in to view and edit LabJack configurations.</span>
+                    <a href="/" class="btn btn-sm btn-primary">Go to Login</a>
+                {:else}
+                    <span>{load.message}</span>
+                    <button onclick={loadLabJacks} class="btn btn-sm btn-error">Retry</button>
+                {/if}
+            </div>
         {:else if labjacks.size === 0}
             <!-- Empty State -->
             <div class="text-center py-12">
@@ -493,9 +426,8 @@ running.
                 <h3 class="text-xl font-semibold mb-2">No LabJack Configurations Found</h3>
                 <p class="text-base-content/70 mb-6">Get started by adding your first LabJack device configuration.</p>
                 <button
-                    onclick={handleAddNew}
+                    onclick={() => setEditor({ s: "adding", draft: newLabJackConfig() })}
                     class="btn btn-warning"
-                    disabled={!connected}
                 >
                     Add Your First LabJack
                 </button>
@@ -527,7 +459,7 @@ running.
                                         </svg>
                                     </a>
                                     <button
-                                        onclick={() => handleEdit(key, config)}
+                                        onclick={() => setEditor({ s: "editing", key, original: config })}
                                         class="btn btn-sm btn-primary btn-circle"
                                         title="Edit Configuration"
                                         aria-label="Edit Configuration"
@@ -575,10 +507,10 @@ running.
                                     <div class="text-sm">
                                         <span class="text-base-content/70 mb-2 block">Channels:</span>
                                         <div class="flex flex-wrap gap-1">
-                                            {#each config.sensor_settings.channels_enabled as channel, index}
+                                            {#each channelsOf(config.sensor_settings) as row}
                                                 <span class="badge badge-outline badge-sm">
-                                                    Ch {channel}: {config.sensor_settings.data_formats[index] || 'N/A'} 
-                                                    ({channelUnit(config, channel, index)})
+                                                    Ch {row.channel}: {row.format}
+                                                    ({row.unit ?? `${RAW_UNIT}?`})
                                                 </span>
                                             {/each}
                                         </div>
@@ -613,13 +545,14 @@ running.
     </div>
 
     <!-- Configuration Modal -->
-    {#if showModal && editingConfig}
+    {#if editorConfig}
         <LabJackConfigModal
-            config={editingConfig}
-            isAddingNew={isAddingNew}
-            existingLabJacks={labjacks}
+            config={editorConfig}
+            isAddingNew={editor.s === "adding"}
+            others={otherConfigs}
+            {saveError}
             onSave={handleSave}
-            onClose={handleModalClose}
+            onClose={() => setEditor({ s: "closed" })}
         />
     {/if}
 </div>
