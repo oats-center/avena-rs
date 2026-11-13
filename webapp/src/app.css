@@ -1,3 +1,36 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* Design tokens. Surfaces and text come from the daisyUI theme in tailwind.config.js;
+   these are the values the theme does not carry. Canvas code reads them with
+   getComputedStyle. */
+:root {
+  --line: #262c35;      /* card and divider borders */
+  --edge: #2c333d;      /* control borders, pressed segment */
+  --muted: #9aa3af;     /* labels */
+  --soft: #c9ced6;      /* secondary values */
+  --grid: #232932;      /* plot grid */
+  /* Channel colours, by position in the enabled-channel list. */
+  --s0: #4c9aff; --s1: #ff8a4c; --s2: #2fbf8f; --s3: #a78bfa; --s4: #f472b6; --s5: #d4a72c;
+  --s6: #5eead4; --s7: #f87171;
+}
+
+@layer components {
+  /* Card surface. */
+  .panel { @apply rounded-xl border border-line bg-base-100; }
+  /* Text input, select. 44 px tall so it is a comfortable touch target. */
+  .field { @apply h-11 rounded-lg border border-edge bg-base-300 px-3 text-sm text-base-content outline-none focus:border-primary; }
+  /* Small caption above a control. */
+  .cap { @apply text-[13px] text-muted; }
+  /* Segmented control: a .seg wrapper with <button aria-pressed> children. */
+  .seg { @apply inline-flex rounded-lg border border-edge bg-base-100 p-[3px]; }
+  .seg > button { @apply h-[38px] rounded-md px-3.5 text-sm text-muted; }
+  .seg > button[aria-pressed="true"] { @apply bg-secondary font-medium text-base-content; }
+  /* Buttons. */
+  .btn-main { @apply inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-content disabled:opacity-50; }
+  .btn-line { @apply inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-edge px-4 text-sm text-base-content disabled:opacity-50; }
+  .btn-icon { @apply grid h-11 w-11 place-items-center rounded-lg text-soft hover:text-base-content; }
+  /* Numbers. */
+  .num { @apply font-mono tabular-nums; }
+}
