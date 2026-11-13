@@ -288,10 +288,10 @@ export async function downloadExportViaNats(
   let exporterDone = false;
   let cancelSent = false;
   const idleTimeoutMs = options.idleTimeoutMs ?? 10 * 60_000;
-  let timeout: ReturnType<typeof setTimeout>;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
 
-  // Restarts the idle timer. When it fires, unsubscribing ends the `for await`
-  // loop below, which then throws the timeout error.
+  // Starts or restarts the idle timer. When it fires, unsubscribing ends the
+  // `for await` loop below, which then throws the timeout error.
   const resetIdleTimeout = () => {
     clearTimeout(timeout);
     timeout = setTimeout(() => {
@@ -303,15 +303,7 @@ export async function downloadExportViaNats(
       }
     }, idleTimeoutMs);
   };
-
-  timeout = setTimeout(() => {
-    timedOut = true;
-    try {
-      sub.unsubscribe();
-    } catch {
-      // Subscription may already be closed.
-    }
-  }, idleTimeoutMs);
+  resetIdleTimeout();
 
   // Tells the exporter to stop. Best effort: the connection may already be closed.
   const sendCancel = () => {
@@ -441,7 +433,7 @@ export async function downloadExportViaNats(
           blob,
           streamed: onChunk !== undefined,
           fileName,
-          size: summary?.bytesSent ?? totalBytes ?? blob.size,
+          size: summary?.bytesSent ?? totalBytes,
           missingChannels: summary?.missingChannels ?? [],
         };
       }

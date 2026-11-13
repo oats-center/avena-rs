@@ -3,8 +3,8 @@
  * Access API (`showSaveFilePicker`, Chromium browsers), otherwise through a download
  * link for the finished Blob (Firefox, Safari).
  *
- * The save picker needs a user gesture, so the page calls {@link pickSaveFile}
- * synchronously in the export click handler, before its first `await`. The chunks are
+ * The save picker needs a user gesture, so `ExportJob.start` calls {@link pickSaveFile}
+ * synchronously in the export submit handler, before its first `await`. The chunks are
  * then passed to `downloadExportViaNats` as its `onChunk` hook (see
  * {@link runAndSaveExport}): every chunk is written to the file, and the write finishes,
  * before the chunk is acknowledged. A slow disk therefore slows the exporter down

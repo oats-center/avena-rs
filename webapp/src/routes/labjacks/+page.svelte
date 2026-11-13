@@ -1,13 +1,11 @@
 <script lang="ts">
     import { onMount, onDestroy } from "svelte";
-    import { connect, getKeys, getKeyValues, updateConfig, deleteKey } from "$lib/nats.svelte";
+    import { clearSession, configStore, readSession, sharedConnection } from "$lib/config-store";
     import { RAW_UNIT } from "$lib/calibration";
-    import { planConfigSave } from "$lib/plot/config-key";
     import LabJackConfigModal from "$lib/components/LabJackConfigModal.svelte";
     import {
         channelsOf,
         newLabJackConfig,
-        normalizeLabJackConfig,
         type LabJackConfig
     } from "$lib/labjack-config";
 
@@ -25,8 +23,8 @@
         | { s: "editing"; key: string; original: LabJackConfig };
     
     /**
-     * Configs shown as cards, keyed by their KV key in `avenabox`. Replaced, not mutated,
-     * on change.
+     * Configs shown as cards, keyed by their KV key in `avenabox`: a copy of the config
+     * store's. Replaced, not mutated, on change.
      */
     let labjacks = $state<Map<string, LabJackConfig>>(new Map());
     let load = $state<Load>({ s: "loading" });
@@ -46,104 +44,48 @@
     const otherConfigs = $derived(
         Array.from(labjacks).filter(([key]) => editor.s !== "editing" || key !== editor.key).map(([, config]) => config)
     );
-    /**
-     * Connection opened by {@link loadLabJacks} and used for KV reads, and for writes and
-     * deletes while it is open. Closed before each reload and when the page is destroyed.
-     */
-    let natsService: any = null;
     /** Incremented by each {@link loadLabJacks} call; older calls see they are stale. */
     let loadGeneration = 0;
-    /** Set in `onDestroy`, so a load that finishes afterwards closes its connection. */
-    let destroyed = false;
-    
-    onMount(async () => {
-        await loadLabJacks();
-    });
 
+    onMount(loadLabJacks);
+    // A load still waiting must not touch the page after it is gone.
     onDestroy(() => {
-        destroyed = true;
-        closeConnection();
+        loadGeneration++;
     });
 
-    /** Closes this page's connection, if any, without waiting. */
-    function closeConnection() {
-        const service = natsService;
-        natsService = null;
-        if (!service) return;
-        try {
-            service.connection.close().catch((err: unknown) => console.error("Error closing NATS connection:", err));
-        } catch (err) {
-            console.error("Error closing NATS connection:", err);
-        }
-    }
-    
     /**
-     * Connects to central NATS and loads all LabJack configs.
+     * Loads all LabJack configs over the session's shared connection.
      *
-     * Reads `serverName` and `credentialsContent` from sessionStorage and opens a new
-     * connection, then lists keys matching
-     * `*.*.*.config` in bucket `avenabox`, reads them with `getKeyValues` (several reads
-     * in flight at once, so the load costs a few round trips instead of one per key) and
-     * parses each one with {@link normalizeLabJackConfig}. A key that fails to read or
-     * parse is logged and skipped. Cards keep the listing order.
-     * Replaces {@link labjacks} with the result and sets `load` to `ready`, or to
-     * `needLogin` when login data is missing, or to `failed` when the connection or the
-     * listing fails; the promise does not reject.
+     * `configStore.list()` reads every `*.*.*.config` key of bucket `avenabox` with one
+     * consumer; a value that does not parse is logged and skipped. Replaces
+     * {@link labjacks} with the result and sets `load` to `ready`, or to `needLogin`
+     * when login data is missing, or to `failed` when the connection or the listing
+     * fails; the promise does not reject.
      *
      * @remarks
-     * Also used by the Retry button. Each call first closes the previous connection. If
-     * a newer call starts, or the page is destroyed, while this one is waiting, this one
-     * closes the connection it opened and changes nothing.
+     * Also used by the Retry button. If a newer call starts, or the page is destroyed,
+     * while this one is waiting, this one changes nothing.
      */
     async function loadLabJacks() {
         const generation = ++loadGeneration;
-        const superseded = () => generation !== loadGeneration || destroyed;
         load = { s: "loading" };
-        closeConnection();
-        
+        if (!readSession()) {
+            load = { s: "needLogin" };
+            return;
+        }
         try {
-            const serverName = sessionStorage.getItem("serverName");
-            const credentialsContent = sessionStorage.getItem("credentialsContent");
-            
-            if (!serverName || !credentialsContent) {
-                load = { s: "needLogin" };
-                return;
-            }
-            
-            const service = await connect(serverName, credentialsContent);
-            if (superseded()) {
-                service?.connection.close().catch(() => {});
-                return;
-            }
-            if (!service) {
+            const connected = await sharedConnection();
+            if (generation !== loadGeneration) return;
+            if (!connected) {
                 load = { s: "failed", message: "Failed to connect to NATS server" };
                 return;
             }
-            natsService = service;
-            
-            // Get all LabJack config keys from avenabox bucket
-            const keys = await getKeys(service, "avenabox", "*.*.*.config");
-            
-            const newLabJacks = new Map<string, LabJackConfig>();
-            
-            // Read the configurations concurrently; results come back in key order.
-            const values = await getKeyValues(service, "avenabox", keys);
-            keys.forEach((key, index) => {
-                const result = values[index];
-                try {
-                    if (result.status === "rejected") throw result.reason;
-                    const config = normalizeLabJackConfig(JSON.parse(result.value));
-                    if (config) newLabJacks.set(key, config);
-                } catch (err) {
-                    console.error(`Failed to parse config for key ${key}:`, err);
-                }
-            });
-            
-            if (superseded()) return;
-            labjacks = newLabJacks;
+            const configs = await configStore.list();
+            if (generation !== loadGeneration) return;
+            labjacks = configs;
             load = { s: "ready" };
         } catch (err) {
-            if (superseded()) return;
+            if (generation !== loadGeneration) return;
             console.error("Error loading LabJacks:", err);
             load = { s: "failed", message: "Failed to load LabJack configurations" };
         }
@@ -160,13 +102,10 @@
         saveError = "";
         editor = next;
     }
-    
+
     /**
-     * Deletes a config from KV after the user confirms.
-     *
-     * Calls `deleteKey` on this page's connection, or on a short-lived one opened with the
-     * sessionStorage credentials when the page has none open. On success the card is
-     * removed from {@link labjacks}; on failure `actionError` is set.
+     * Deletes a config from KV after the user confirms. On success the card is removed
+     * from {@link labjacks}; on failure `actionError` is set.
      *
      * @param key - KV key in `avenabox` to delete.
      */
@@ -175,124 +114,56 @@
         if (!confirm(`Delete LabJack "${name}" (key "${key}") from KV? This cannot be undone.`)) {
             return;
         }
-        
+
         actionError = "";
-        try {
-            const serverName = sessionStorage.getItem("serverName");
-            const credentialsContent = sessionStorage.getItem("credentialsContent");
-            
-            if (!serverName || !credentialsContent) {
-                actionError = `"${name}" was not deleted: no NATS login found.`;
-                return;
-            }
-            
-            // Delete the key using the delete operation
-            const success = await deleteKey(serverName, credentialsContent, "avenabox", key, natsService);
-            
-            if (success) {
-                // Remove from local state
-                const newLabJacks = new Map(labjacks);
-                newLabJacks.delete(key);
-                labjacks = newLabJacks;
-            } else {
-                actionError = `Failed to delete LabJack "${name}".`;
-            }
-        } catch (err) {
-            console.error("Error deleting LabJack:", err);
+        if (await configStore.remove(key)) {
+            labjacks = configStore.configs();
+        } else {
             actionError = `Failed to delete LabJack "${name}".`;
         }
     }
-    
+
     /**
-     * Writes a config from the modal to KV and updates the card list.
+     * Writes a config from the modal to KV with `configStore.save` and updates the
+     * card list.
      *
-     * The config is cleaned with {@link normalizeLabJackConfig}. The key comes from
-     * `planConfigSave`: a new config goes to `<site>.<box>.<source>.config`; an edit that
-     * keeps site, box and source stays under the key it was loaded from; an edit that
-     * changes any of them moves to the key of the new identity. Saving onto a key that
-     * already holds another config is refused.
+     * The store chooses the key: a new config goes to `<site>.<box>.<source>.config`;
+     * an edit that keeps site, box and source stays under the key it was loaded from;
+     * an edit that changes any of them moves to the key of the new identity, after the
+     * user confirms. Saving onto a key that already holds another config is refused.
      *
-     * A move asks for confirmation, writes the new key, and only after that write
-     * succeeds deletes the old key, so a failed write never loses the config. If the
-     * delete fails, both keys remain and `actionError` says so. Edge boxes read the key named
+     * A move writes the new key and only then deletes the old one. If the delete
+     * fails, both keys remain and `actionError` says so. Edge boxes read the key named
      * in their `CFG_KEY` setting and ignore deletes, so a box keeps running its last
      * config until `CFG_KEY` is changed to the new key.
      *
-     * `updateConfig` and `deleteKey` use this page's connection while it is open, and
-     * otherwise open their own short-lived ones. On success the modal closes; on failure
-     * the modal stays open and shows `saveError`.
+     * On success the modal closes; on failure the modal stays open and shows
+     * `saveError`.
      *
      * @param config - Config returned by `LabJackConfigModal`.
      */
     async function handleSave(config: LabJackConfig) {
         if (editor.s === "closed") return;
-        const editing = editor.s === "editing" ? editor : null;
         saveError = "";
-        try {
-            const serverName = sessionStorage.getItem("serverName");
-            const credentialsContent = sessionStorage.getItem("credentialsContent");
-            
-            if (!serverName || !credentialsContent) {
-                saveError = "Not saved: no NATS login found. Log in again.";
-                return;
-            }
-            
-            const sanitizedConfig = normalizeLabJackConfig(config)!;
-            const plan = planConfigSave({
-                isAddingNew: !editing,
-                editingKey: editing?.key ?? "",
-                original: editing?.original ?? null,
-                updated: sanitizedConfig,
-                existingKeys: labjacks.keys()
-            });
-            const key = plan.key;
-
-            if (plan.conflict) {
-                saveError = `Not saved: another configuration already uses key "${key}". Change the site, box or source.`;
-                return;
-            }
-            if (
-                plan.previousKey &&
-                !confirm(
-                    `Site, box or source changed, so this configuration moves from "${plan.previousKey}" to "${key}".\n\n` +
-                    `An edge box reads the key named in its CFG_KEY setting. Until that is changed to "${key}", ` +
-                    `the box keeps running its last configuration and does not see this edit.\n\nContinue?`
-                )
-            ) {
-                return;
-            }
-
-            const success = await updateConfig(serverName, credentialsContent, "avenabox", key, sanitizedConfig, natsService);
-            
-            if (success) {
-                // Update local state
-                const newLabJacks = new Map(labjacks);
-                newLabJacks.set(key, sanitizedConfig);
-
-                // Remove the old key only after the new one is stored.
-                if (plan.previousKey) {
-                    const deleted = await deleteKey(serverName, credentialsContent, "avenabox", plan.previousKey, natsService);
-                    if (deleted) {
-                        newLabJacks.delete(plan.previousKey);
-                    } else {
-                        actionError = `Saved under "${key}", but the old key "${plan.previousKey}" could not be deleted. Delete it by hand.`;
-                    }
-                }
-                labjacks = newLabJacks;
-                setEditor({ s: "closed" });
-            } else {
-                saveError = "Failed to save LabJack configuration";
-            }
-        } catch (err) {
-            console.error("Error saving LabJack:", err);
-            saveError = "Failed to save LabJack configuration";
+        const result = await configStore.save(config, editor.s === "editing" ? editor : null, (oldKey, newKey) =>
+            confirm(
+                `Site, box or source changed, so this configuration moves from "${oldKey}" to "${newKey}".\n\n` +
+                `An edge box reads the key named in its CFG_KEY setting. Until that is changed to "${newKey}", ` +
+                `the box keeps running its last configuration and does not see this edit.\n\nContinue?`
+            )
+        );
+        if (result.ok || result.reason === "old-key-left") {
+            if (!result.ok) actionError = result.message;
+            labjacks = configStore.configs();
+            setEditor({ s: "closed" });
+        } else {
+            saveError = result.message;
         }
     }
 
-    /** Removes the login data from sessionStorage and does a full page load of `/`. */
+    /** Ends the session (login data and shared connection) and does a full page load of `/`. */
     function logout() {
-        sessionStorage.removeItem("serverName");
-        sessionStorage.removeItem("credentialsContent");
+        clearSession();
         window.location.href = "/";
     }
 </script>
@@ -301,20 +172,19 @@
 @component
 LabJack config list at `/labjacks`. It takes no URL parameters.
 
-Reads `serverName` and `credentialsContent` from sessionStorage (written by the login
-page) and opens a connection to central NATS, closed on retry and when leaving the page. If either item is missing it shows
-only an error with a link back to `/`. Adding a config is disabled until the connection is
-open. The header shows Logout only when the login data is present, and a Log in link
-otherwise.
+Uses the session's shared connection to central NATS (`sharedConnection` in
+`$lib/config-store`: the one the login page opened, or a new one from the stored login
+data after a page reload) and never closes it. Without login data it shows only an
+error with a link back to `/`. Adding a config is disabled until the configs are
+loaded. The header shows Logout only when the login data is present, and a Log in link
+otherwise; Logout closes the shared connection.
 
-KV bucket `avenabox`:
+KV bucket `avenabox`, through `configStore`:
 - Reads every key matching `*.*.*.config` (one LabJack config each, shown as a card)
   (older versions also read `calibration.*` preset keys; this page no longer does).
 - Writes a config to `<site>.<box>.<source>.config` on save (an edit that changes site,
   box or source moves it to the new key and then deletes the old one), deletes a config
-  key on delete. Writes
-  and deletes go through `updateConfig` and `deleteKey`, on the page's connection while it
-  is open and otherwise on a short-lived connection of their own.
+  key on delete.
 
 The page subscribes to no subjects. Editing and adding are done in
 `LabJackConfigModal`, which gets the config, `isAddingNew`, the other loaded configs,

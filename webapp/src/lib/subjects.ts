@@ -136,9 +136,50 @@ export function padChannel(channel: number): string {
  * @param config - LabJack config.
  * @returns `true` if the trimmed root is `avenars` or any of `site_id`, `box_id` or
  *   `source_id` is non-empty.
+ *
+ * @remarks
+ * `normalizeLabJackConfig` (`labjack-config.ts`) fills an absent `source_id` with
+ * `labjack_name` and an absent `nats_subject` with `avenars`, and every config the
+ * dashboard uses goes through it. So the legacy layout is reached only by a stored
+ * config with a root other than `avenars`, no site and box, and either an explicitly
+ * empty `source_id` or an empty `labjack_name`.
  */
 function usesStructuredNamespace(config: LabJackSubjectConfig): boolean {
   return config.nats_subject.trim() === "avenars" || Boolean(config.site_id || config.box_id || config.source_id);
+}
+
+/**
+ * Derives the sanitized tokens that name one source in structured subjects and keys.
+ *
+ * Missing or empty values fall back to `unknown-site` and `unknown-box`, and the source
+ * falls back from `source_id` to `labjack_name` to `asset<NNN>`, like Rust's
+ * `source_token`.
+ *
+ * @param config - Identity fields of the config.
+ * @param sourceWithoutAsset - Source text to use in place of `asset<NNN>`. Only
+ *   {@link labjackConfigKey} passes it, for a config without a usable asset number; the
+ *   subject builders format whatever number they are given.
+ * @returns The tokens. `root` is the sanitized `nats_subject` (`unknown` without one).
+ */
+function sourceIdentity(
+  config: {
+    nats_subject?: string;
+    site_id?: string | null;
+    box_id?: string | null;
+    source_id?: string | null;
+    labjack_name?: string | null;
+    asset_number?: number | null;
+  },
+  sourceWithoutAsset?: string
+): { root: string; site: string; box: string; source: string } {
+  return {
+    root: sanitizeToken(config.nats_subject ?? ""),
+    site: sanitizeToken(config.site_id || "unknown-site"),
+    box: sanitizeToken(config.box_id || "unknown-box"),
+    source: sanitizeToken(
+      config.source_id || config.labjack_name || sourceWithoutAsset || `asset${padAsset(config.asset_number as number)}`
+    )
+  };
 }
 
 /**
@@ -171,14 +212,8 @@ export function liveLabJackChannelSubject(config: LabJackSubjectConfig, channel:
     return `${config.nats_subject}.${padAsset(config.asset_number)}.data.${padChannel(channel)}`;
   }
 
-  const root = sanitizeToken(config.nats_subject);
-  const siteId = sanitizeToken(config.site_id || "unknown-site");
-  const boxId = sanitizeToken(config.box_id || "unknown-box");
-  const sourceId = sanitizeToken(
-    config.source_id || config.labjack_name || `asset${padAsset(config.asset_number)}`
-  );
-
-  return `${root}.${siteId}.${boxId}.${sourceId}.live.${padChannel(channel)}`;
+  const { root, site, box, source } = sourceIdentity(config);
+  return `${root}.${site}.${box}.${source}.live.${padChannel(channel)}`;
 }
 
 /**
@@ -196,14 +231,8 @@ export function liveLabJackChannelPattern(config: LabJackSubjectConfig): string 
     return `${config.nats_subject}.${padAsset(config.asset_number)}.data.ch##`;
   }
 
-  const root = sanitizeToken(config.nats_subject);
-  const siteId = sanitizeToken(config.site_id || "unknown-site");
-  const boxId = sanitizeToken(config.box_id || "unknown-box");
-  const sourceId = sanitizeToken(
-    config.source_id || config.labjack_name || `asset${padAsset(config.asset_number)}`
-  );
-
-  return `${root}.${siteId}.${boxId}.${sourceId}.live.ch##`;
+  const { root, site, box, source } = sourceIdentity(config);
+  return `${root}.${site}.${box}.${source}.live.ch##`;
 }
 
 /**
@@ -232,14 +261,10 @@ export function labjackConfigKey(config: {
   labjack_name?: string | null;
   asset_number?: number | null;
 }): string {
-  const siteId = sanitizeToken(config.site_id || "unknown-site");
-  const boxId = sanitizeToken(config.box_id || "unknown-box");
   const asset = config.asset_number;
   const hasAsset = typeof asset === "number" && Number.isSafeInteger(asset) && asset >= 0;
-  const sourceId = sanitizeToken(
-    config.source_id || config.labjack_name || (hasAsset ? `asset${padAsset(asset)}` : "unknown-source")
-  );
-  return `${siteId}.${boxId}.${sourceId}.config`;
+  const { site, box, source } = sourceIdentity(config, hasAsset ? undefined : "unknown-source");
+  return `${site}.${box}.${source}.config`;
 }
 
 /**
@@ -254,12 +279,6 @@ export function labjackConfigKey(config: {
  *   `avenars.i69.i69-mu1.i69-lj2.export.request`.
  */
 export function archiveExportRequestSubject(config: LabJackSubjectConfig): string {
-  const root = sanitizeToken(config.nats_subject);
-  const siteId = sanitizeToken(config.site_id || "unknown-site");
-  const boxId = sanitizeToken(config.box_id || "unknown-box");
-  const sourceId = sanitizeToken(
-    config.source_id || config.labjack_name || `asset${padAsset(config.asset_number)}`
-  );
-
-  return `${root}.${siteId}.${boxId}.${sourceId}.export.request`;
+  const { root, site, box, source } = sourceIdentity(config);
+  return `${root}.${site}.${box}.${source}.export.request`;
 }

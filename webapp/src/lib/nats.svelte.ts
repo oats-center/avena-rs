@@ -1,29 +1,22 @@
 /**
- * Connection helpers for central NATS and the KV bucket `avenabox`.
+ * Connection helpers for central NATS.
  *
  * The dashboard talks to central NATS over WebSocket only. This module turns the
- * server text a user types (with or without a scheme) into WebSocket URLs, connects
- * with the contents of a `.creds` file, and wraps the KV calls the pages use to list,
- * read, write and delete LabJack configuration keys.
+ * server text a user types (with or without a scheme) into WebSocket URLs and connects
+ * with the contents of a `.creds` file. The session's shared connection and the KV
+ * reads and writes of LabJack configs are in `config-store.ts`.
  *
  * @module
  */
 import { jetstream } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { wsconnect, credsAuthenticator, type NatsConnection } from "@nats-io/nats-core";
+import { wsconnect, credsAuthenticator, type ConnectionOptions, type NatsConnection } from "@nats-io/nats-core";
 
 /** Matches server text that starts with a URL scheme such as `ws://`. */
 const SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 
 /** Encodes `.creds` text for the authenticator. */
 const textEncoder = new TextEncoder();
-
-/**
- * Most KV reads {@link getKeyValues} keeps in flight at once. Enough to hide the round
- * trip on a slow link (100-350 ms), few enough that the last reply of a batch of
- * configs does not queue behind megabytes of others on a 2 Mbit/s link.
- */
-export const KV_READ_CONCURRENCY = 16;
 
 /**
  * Removes one trailing slash from a URL string.
@@ -106,7 +99,8 @@ function buildServerCandidates(serverName: string): string[] {
 /**
  * Open connection to central NATS plus the KV manager bound to it.
  *
- * Returned by {@link connect} and passed to the KV helpers and the exporter client.
+ * Returned by {@link connect} and used by the config store, the live feed and the
+ * exporter client.
  */
 export class NatsService {
   /** Open WebSocket connection to central NATS. */
@@ -132,8 +126,8 @@ export class NatsService {
   /**
    * Opens a KV bucket once per connection and returns the same handle afterwards.
    *
-   * Opening only binds a handle to the bucket's stream; the helpers below used to do it
-   * on every call. A failed open is not kept, so the next call tries again.
+   * Opening costs one round trip (the stream's info). A failed open is not kept, so the
+   * next call tries again.
    *
    * @param name - KV bucket name, e.g. `avenabox`.
    * @returns The bucket handle.
@@ -164,6 +158,10 @@ export class NatsService {
  * bucket is opened. An account without JetStream then fails on the first KV request
  * instead of on open.
  *
+ * Once connected, the client reconnects without limit (`maxReconnectAttempts: -1`)
+ * instead of closing the connection after about 20 s without the server. The first
+ * connection attempt is still made once per candidate URL.
+ *
  * @param serverName - Server text as typed, e.g. `nats1.oats:8080`. A missing
  *   scheme is filled in from the page protocol, and the other scheme is tried next.
  * @param credentialsContent - Contents of a `.creds` file, not a path. Omit to
@@ -181,7 +179,7 @@ export async function connect(serverName: string, credentialsContent?: string): 
   const servers = buildServerCandidates(serverName);
   if (servers.length === 0) return null;
 
-  const connectionOptions: any = {};
+  const connectionOptions: ConnectionOptions = { maxReconnectAttempts: -1 };
   if (credentialsContent) {
     try {
       const creds = textEncoder.encode(credentialsContent);
@@ -199,7 +197,7 @@ export async function connect(serverName: string, credentialsContent?: string): 
       const nc = await wsconnect({
         ...connectionOptions,
         servers: server,
-        tls: server.startsWith("ws:") ? false : undefined
+        tls: server.startsWith("ws:") ? null : undefined
       });
       const kvm = new Kvm(jetstream(nc, { checkAPI: false }));
       return new NatsService(nc, kvm);
@@ -217,200 +215,15 @@ export async function connect(serverName: string, credentialsContent?: string): 
 }
 
 /**
- * Lists the keys in a KV bucket.
+ * Closes a connection without waiting, logging instead of throwing if closing fails.
  *
- * @param nats - Connected service from {@link connect}.
- * @param bucket - KV bucket name, e.g. `avenabox`.
- * @param filter - Optional key filter with NATS wildcards (`*`, `>`). Omit to list
- *   every key.
- * @returns The keys, in the order the server lists them.
- * @throws If `nats` is not set, the bucket cannot be opened, or listing fails.
+ * @param service - Service to close, or `null`.
  */
-export async function getKeys(nats: NatsService, bucket: string, filter?: string): Promise<string[]> {
-  if (!nats) throw new Error("NATS connection is not initialized");
-  
-  const kv = await nats.bucket(bucket);
-  const keysList: string[] = [];
-  const keys = await kv.keys(filter);
-  
-  for await (const key of keys ) {
-    keysList.push(key);
-  }
-  
-  return keysList;
-}
-
-/**
- * Reads one value from a KV bucket as a string.
- *
- * @param nats - Connected service from {@link connect}.
- * @param bucket - KV bucket name, e.g. `avenabox`.
- * @param key - Key to read, e.g. `<site>.<box>.<source>.config`.
- * @returns The value decoded as UTF-8 text. When the key has no entry or its value
- *   is empty, resolves to the literal string `"Key value does not exist"` rather
- *   than rejecting, so callers must check for it before parsing.
- * @throws If `nats` is not set, the bucket cannot be opened, or the read fails.
- */
-export async function getKeyValue(nats: NatsService, bucket: string, key: string): Promise<string> {
-  if (!nats) throw new Error("Nats connection is not initialized");
-  
-  const kv = await nats.bucket(bucket);
-  let val = await kv.get(key);
-  
-  const valStr = val?.string() || "Key value does not exist";
-  
-  return valStr;
-}
-
-/**
- * Reads several values from a KV bucket, keeping up to `concurrency` reads in flight.
- *
- * Each read costs one round trip, so reading N keys one after another costs N round
- * trips; this costs about N / `concurrency`. Each key is read as by
- * {@link getKeyValue}, and one failed read does not stop the others.
- *
- * @param nats - Connected service from {@link connect}.
- * @param bucket - KV bucket name, e.g. `avenabox`.
- * @param keys - Keys to read.
- * @param concurrency - Most reads in flight at once. Default {@link KV_READ_CONCURRENCY}.
- * @returns One result per key, in the order of `keys`: the value (see
- *   {@link getKeyValue}, including its `"Key value does not exist"` text) or the error.
- */
-export async function getKeyValues(
-  nats: NatsService,
-  bucket: string,
-  keys: readonly string[],
-  concurrency: number = KV_READ_CONCURRENCY
-): Promise<PromiseSettledResult<string>[]> {
-  const results: PromiseSettledResult<string>[] = new Array(keys.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < keys.length) {
-      const index = next++;
-      try {
-        results[index] = { status: "fulfilled", value: await getKeyValue(nats, bucket, keys[index]) };
-      } catch (reason) {
-        results[index] = { status: "rejected", reason };
-      }
-    }
-  };
-  const workers = Math.max(1, Math.min(Math.floor(concurrency) || 1, keys.length));
-  await Promise.all(Array.from({ length: workers }, worker));
-  return results;
-}
-
-/**
- * Writes one string value to a KV bucket.
- *
- * @param nats - Connected service from {@link connect}.
- * @param bucket - KV bucket name, e.g. `avenabox`.
- * @param key - Key to write.
- * @param newValue - Value to store.
- * @throws If `nats` is not set, the bucket cannot be opened, or the put fails.
- */
-export async function putKeyValue(nats: NatsService, bucket: string, key: string, newValue: string): Promise<void> {
-  if (!nats) throw new Error("Nats connection is not initialized");
-  const kv = await nats.bucket(bucket);
-  await kv.put(key, newValue);
-}
-
-/**
- * Closes a short-lived connection, logging instead of throwing if closing fails.
- *
- * @param nats - Service to close, or `null` if connecting failed.
- */
-async function closeQuietly(nats: NatsService | null): Promise<void> {
-  if (!nats) return;
+export function closeQuietly(service: NatsService | null): void {
+  if (!service) return;
   try {
-    await nats.connection.close();
+    service.connection.close().catch((error) => console.error("Failed to close NATS connection:", error));
   } catch (error) {
     console.error("Failed to close NATS connection:", error);
-  }
-}
-
-/**
- * Returns `shared` when it is still open, so a write can skip opening a connection.
- *
- * @param shared - Connection the caller already holds, or `null`/`undefined`.
- * @returns `shared`, or `null` when it is missing or closed.
- */
-function openShared(shared: NatsService | null | undefined): NatsService | null {
-  return shared && !shared.connection.isClosed() ? shared : null;
-}
-
-/**
- * Writes a configuration object to KV as JSON.
- *
- * The object is serialized with two-space indentation. Errors are logged to the
- * console and reported through the return value instead of being thrown.
- *
- * Uses `shared` when it is given and still open, which saves the connection setup
- * (several round trips on a slow link); it is left open. Otherwise a new connection
- * is opened and always closed before returning.
- *
- * @param serverName - Server text passed to {@link connect}.
- * @param credentialsContent - Contents of a `.creds` file, not a path.
- * @param bucket - KV bucket name, e.g. `avenabox`.
- * @param key - Key to write, e.g. `<site>.<box>.<source>.config`.
- * @param configData - Value passed to `JSON.stringify`.
- * @param shared - Open connection to reuse, such as the page's own. Optional.
- * @returns `true` if the value was written, `false` if connecting or writing failed.
- */
-export async function updateConfig(serverName: string, credentialsContent: string, bucket: string, key: string, configData: any, shared?: NatsService | null): Promise<boolean> {
-  const reused = openShared(shared);
-  let nats: NatsService | null = null;
-  try {
-    nats = reused ?? await connect(serverName, credentialsContent);
-    if (!nats) {
-      console.error("Failed to connect to NATS for update");
-      return false;
-    }
-    
-    const configJson = JSON.stringify(configData, null, 2);
-    await putKeyValue(nats, bucket, key, configJson);
-    return true;
-  } catch (error) {
-    console.error("Failed to update config:", error);
-    return false;
-  } finally {
-    if (!reused) await closeQuietly(nats);
-  }
-}
-
-/**
- * Deletes one key from a KV bucket.
- *
- * Uses the KV `delete` operation, which records a delete marker rather than purging
- * the key's history. Errors are logged to the console and reported through the
- * return value instead of being thrown.
- *
- * Uses `shared` when it is given and still open, and leaves it open. Otherwise a new
- * connection is opened and always closed before returning.
- *
- * @param serverName - Server text passed to {@link connect}.
- * @param credentialsContent - Contents of a `.creds` file, not a path.
- * @param bucket - KV bucket name, e.g. `avenabox`.
- * @param key - Key to delete.
- * @param shared - Open connection to reuse, such as the page's own. Optional.
- * @returns `true` if the key was deleted, `false` if connecting or deleting failed.
- */
-export async function deleteKey(serverName: string, credentialsContent: string, bucket: string, key: string, shared?: NatsService | null): Promise<boolean> {
-  const reused = openShared(shared);
-  let nats: NatsService | null = null;
-  try {
-    nats = reused ?? await connect(serverName, credentialsContent);
-    if (!nats) {
-      console.error("Failed to connect to NATS for deletion");
-      return false;
-    }
-    
-    const kv = await nats.bucket(bucket);
-    await kv.delete(key);
-    return true;
-  } catch (error) {
-    console.error("Failed to delete key:", error);
-    return false;
-  } finally {
-    if (!reused) await closeQuietly(nats);
   }
 }

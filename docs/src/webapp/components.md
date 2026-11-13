@@ -88,11 +88,12 @@ state the page owns.
   called after a change that alters what the plot shows.
 - **`StatsPanel`** is the Data Statistics card. Props: `config`, `assetNumber`,
   `channels` (the plotted ones), `views` and `connectionState`.
-- **`ExportDialog`** is the Export Historical Data form. Props: `channels`,
-  `selected`, bindable `start` and `end`, `error`, `warning`, `exporting`,
-  `progress`, `total`, `filteredChannels` (channels with filters; the "Include
-  filtered values" box shows when there are any), bindable `includeFiltered`,
-  and the callbacks `ontoggle`, `onsubmit` and `onclose`.
+- **`ExportDialog`** is the Export Historical Data form. It keeps the form
+  values itself and shows the state of the `ExportJob` it is given. Props:
+  `config` (its enabled channels are offered, and the "Include filtered
+  values" box shows when any has filters), `channels` (ticked at first), `job`
+  and the callback `onclose`. After a download that found no samples for some
+  channels it stays open and names them.
 - **`ConnectionBanner`** is the yellow Reconnecting or red Disconnected banner.
   Props: `state`, `reason` and `onreconnect`.
 
@@ -119,7 +120,8 @@ the form closes it without saving; if anything was changed, it asks first.
 |---|---|---|
 | `config` | `LabJackConfig` | The document to edit, or defaults for a new one. Copied once when the form opens. |
 | `isAddingNew` | `boolean` | Adding a new LabJack: turns on the duplicate checks and changes the titles |
-| `existingLabJacks` | `Map<string, LabJackConfig>` | All loaded configurations by key, for the duplicate checks |
+| `others` | `LabJackConfig[]` | Every other loaded configuration (not the one being edited), for the duplicate checks |
+| `saveError` | `string` | Why the last save failed, shown in the form. Default `""` |
 | `onSave` | `(config) => void` | Called with the edited document once it validates |
 | `onClose` | `() => void` | Called to close the form |
 

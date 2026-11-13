@@ -9,16 +9,17 @@ between.
 ## Connecting
 
 The connect page (`/`) takes the central WebSocket address and a `.creds` file.
-It opens a test connection, closes it, and stores the address and the file's
-text in the tab's `sessionStorage` as `serverName` and `credentialsContent`.
-Each later page reads those two values and opens its own connection. There is
-no shared connection object between pages, so a page reload always starts
-from a clean connection. A page closes its connection before it retries and
-when you leave it, so retrying does not pile up connections.
+It opens the session's connection and stores the address and the file's text
+in the tab's `sessionStorage` as `serverName` and `credentialsContent`. The
+list and plot pages then reuse that one connection (`sharedConnection()` in
+`src/lib/config-store.ts`) instead of connecting again; a page only
+unsubscribes when you leave it. After a page reload the connection is opened
+again from the two stored values. Once connected, the client keeps trying to
+reconnect for as long as the tab is open. Logout closes the connection.
 
 The credentials file is read when you press Connect, not when you pick it, so a
 file chosen while the page is still loading is not lost. Pressing Enter or
-clicking Connect again while a test connection is running does nothing.
+clicking Connect again while a connection attempt is running does nothing.
 
 `connect()` in `src/lib/nats.svelte.ts` accepts a bare host name as well as a
 full URL. It builds the `ws://` and `wss://` variants and tries them in order,
@@ -28,7 +29,10 @@ pages show an error message instead of crashing.
 ## The LabJack list
 
 `/labjacks` lists every key in the `avenabox` bucket that matches
-`*.*.*.config` and shows one card per configuration. Configurations are read
+`*.*.*.config` and shows one card per configuration. All bucket access goes
+through `configStore` in `src/lib/config-store.ts`, which reads every
+configuration with a single consumer, chooses the key a configuration is saved
+under, and keeps a copy of what it read in memory. Configurations are read
 through `normalizeLabJackConfig()` in `src/lib/labjack-config.ts`, which fills
 in missing fields and accepts older field names.
 
@@ -42,7 +46,7 @@ Adding or editing a configuration opens `LabJackConfigModal`, which edits a copy
 and returns it. The page writes the result to
 `<site>.<box>.<source>.config`. From there the edge node's streamer picks the
 change up within seconds (see [LabJack configuration](../reference/kv-config.md)).
-Writes and deletes each open a short-lived connection of their own. Closing the
+Writes and deletes use the shared connection. Closing the
 form with unsaved changes asks first. Delete sits at the bottom of each card,
 away from Edit, and asks for confirmation.
 
@@ -55,8 +59,11 @@ node never did: each channel's calibration lives only in its configuration.
 The plot page is `/labjacks/plots/<asset_number>?key=<kv key>`. The key names
 the configuration to plot. Asset numbers are not unique across boxes, so the
 key is what makes the page unambiguous. The page reads that one key, and only
-if it is missing or belongs to another asset number does it list every
+if it is missing or belongs to another asset number does it read every
 `*.*.*.config` key and take the first configuration with that asset number.
+When you come from the list page, the configuration is already in memory: the
+page subscribes from that copy at once and checks it against the bucket
+meanwhile, starting over only if the stored configuration differs.
 
 You choose up to two channels to plot, and the page subscribes to the live
 subjects of those channels only, with plain NATS subscriptions. Subscriptions
@@ -89,8 +96,11 @@ The page keeps one state object per channel (`ChannelView` in
 trigger capture, the live buffer and the snapshot the plot draws. The layout is
 split into components: `ChannelCard` (header badges, Mode & Axis, Trigger
 Settings and the plot), `StatsPanel` (Data Statistics), `ExportDialog` and
-`ConnectionBanner`. The page itself loads the configuration, owns the NATS
-connection, the subscriptions and the decode loop, and runs exports.
+`ConnectionBanner`. `LiveFeed` in `src/lib/plot/live-feed.svelte.ts` owns the
+subscriptions, the message queue, decoding and the connection state;
+`ExportJob` in `src/lib/plot/export-job.svelte.ts` runs an export. The page
+itself loads the configuration, keeps the channel selection and wires these
+together.
 
 Decoding has one quirk worth knowing. The browser can hand over a message as a
 slice of a larger buffer that does not start on an 8-byte boundary, and the

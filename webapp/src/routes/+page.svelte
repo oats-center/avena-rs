@@ -1,17 +1,15 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import { goto } from "$app/navigation";
-    import { connect } from "$lib/nats.svelte";
+    import { sharedConnection, writeSession } from "$lib/config-store";
     
     /**
-     * WebSocket URL of central NATS as typed by the user. `connect` also accepts a bare
-     * host.
+     * WebSocket URL of central NATS as typed by the user. A bare host is accepted too
+     * (see `connect` in `$lib/nats.svelte`).
      */
     let serverName = $state<string>("ws://nats1.oats:8080");
     /** File chosen in the credentials input, kept to show its name. */
     let credentialsFile = $state<File | null>(null);
-    /** Text of the chosen `.creds` file. This, not the file, is sent to `connect`. */
-    let credentialsContent = $state<string>("");
     let loading = $state<boolean>(false);
     /** Error message shown above the form. Empty hides the alert. */
     let alert = $state<string>("");
@@ -57,20 +55,16 @@
     }
 
     /**
-     * Tests the server URL and credentials, then moves on to `/labjacks`.
+     * Connects with the server URL and credentials, then moves on to `/labjacks`.
      *
-     * Opens a connection with `connect` and closes it right away; the connection is only a
-     * check. On success it stores `serverName` and `credentialsContent` in sessionStorage,
-     * where the other pages read them to open their own connections, then navigates with
-     * `goto`, falling back to a full page load if client-side navigation fails. On failure
+     * Opens the session's shared connection (`sharedConnection`), which the other pages
+     * then use instead of connecting again. On success it stores the login data with
+     * `writeSession`, then navigates with `goto`, falling back to a full page load (which
+     * reconnects from the stored login data) if client-side navigation fails. On failure
      * it sets an alert. Errors are caught, so the returned promise does not reject.
      *
      * The credentials file is read from the input here, at submit time. Only one attempt
      * runs at a time; a submit while one is running is ignored.
-     *
-     * @remarks
-     * The credentials are stored as plain text in sessionStorage, so they last for this
-     * browser tab only and are visible to any script on the origin.
      */
     async function connectToNats() {
         if (connecting) return;
@@ -80,8 +74,9 @@
         }
 
         connecting = true;
+        let creds: string;
         try {
-            credentialsContent = await readCredentials();
+            creds = await readCredentials();
         } catch (error) {
             connecting = false;
             alert = "Failed to read credentials file. Please try again.";
@@ -89,7 +84,7 @@
             return;
         }
 
-        if (!credentialsContent) {
+        if (!creds) {
             connecting = false;
             alert = "Please upload a credentials file";
             return;
@@ -98,11 +93,9 @@
         alert = "";
         loading = true;
         try {
-            const natsService = await connect(serverName, credentialsContent);
-            if (natsService) {
-                natsService.connection.close();
-                sessionStorage.setItem("serverName", serverName);
-                sessionStorage.setItem("credentialsContent", credentialsContent);
+            const session = { server: serverName, creds };
+            if (await sharedConnection(session)) {
+                writeSession(session);
                 await goto("/labjacks").catch(() => {
                     window.location.assign("/labjacks");
                 });
@@ -124,16 +117,15 @@
 Login page at `/`. It takes no URL parameters.
 
 The user enters the WebSocket URL of central NATS (default `ws://nats1.oats:8080`) and
-picks a `.creds` file. On submit the page opens a test connection with `connect` from
-`$lib/nats.svelte`, closes it, and writes two sessionStorage items that the other pages
-read to open their own connections:
-
-- `serverName`: the server URL as typed.
-- `credentialsContent`: the full text of the `.creds` file.
+picks a `.creds` file. On submit the page opens the session's shared connection
+(`sharedConnection` in `$lib/config-store`), which the other pages reuse, and stores the
+login data with `writeSession` (sessionStorage items `serverName`, the server URL as
+typed, and `credentialsContent`, the full text of the `.creds` file), so a page reload
+can connect again.
 
 It then navigates to `/labjacks`. The page subscribes to no subjects and reads or writes
-no KV keys. It does not read sessionStorage, so an earlier login in the same tab does not
-skip this page.
+no KV keys. It does not read the stored login data, so an earlier login in the same tab
+does not skip this page.
 -->
 <svelte:head>
     <title>Login - Avena-RS LabJack Management</title>
