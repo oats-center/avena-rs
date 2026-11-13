@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { ALL_CONTENTS } from '../bundle/bundle';
+import { readZip } from '../bundle/zip';
 import type { ExportStreamOptions, ExportStreamResult } from '../exporter';
 import { normalizeLabJackConfig } from '../labjack-config';
 import type { NatsService } from '../nats.svelte';
@@ -158,5 +160,106 @@ describe('ExportJob', () => {
         await Promise.all([run, second]);
         await settle();
         expect(h.log).toEqual(['pick LJ2.csv', 'connect ws://nats CREDS', 'connection closed']);
+    });
+
+    const csv = new TextEncoder().encode(
+        'timestamp,channel,raw_value,calibrated_value,calibration_id\n' +
+            '2026-01-01T00:00:00+00:00,ch00,1,1,identity\n2026-01-01T00:00:00.001+00:00,ch00,2,2,identity\n'
+    );
+    const joined = (parts: Uint8Array[]) => {
+        const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+        parts.reduce((at, part) => (out.set(part, at), at + part.length), 0);
+        return out;
+    };
+
+    it('builds a .zip into the chosen file: chunks go in as they arrive, the rest while building', async () => {
+        const h = harness();
+        const run = h.job.start({ ...form, contents: ALL_CONTENTS }, session);
+        expect(h.log[0]).toMatch(/^pick LJ2_\d{8}T\d{6}Z_\d{8}T\d{6}Z\.zip$/);
+        h.picked.resolve({ createWritable: async () => h.writable });
+        await settle();
+        await h.seen.options!.onChunk!(csv.subarray(0, 70));
+        expect(h.written.length).toBeGreaterThan(0);
+        await h.seen.options!.onChunk!(csv.subarray(70));
+        h.seen.options!.onProgress!(csv.length);
+        h.download.resolve({ ...result, streamed: true, missingChannels: [1] });
+        await run;
+        const entries = readZip(joined(h.written));
+        expect(entries.map((entry) => entry.name)).toEqual(['raw_volts.csv', 'calibrated.csv', 'calibration.json', 'report.html']);
+        expect(entries[0].data).toEqual(csv);
+        expect(h.job.state).toEqual({ s: 'done', size: joined(h.written).length, missing: [1] });
+        await settle();
+        expect(h.log.slice(2)).toEqual(['download', 'file closed', 'connection closed']);
+    });
+
+    it('builds the .zip in memory and saves it through a link where there is no save dialog', async () => {
+        const h = harness({ picker: false });
+        let saved: Blob | null = null;
+        const job = new ExportJob({ ...(h.job as unknown as { deps: ExportDeps }).deps, saveBlob: (blob, name) => void ((saved = blob), h.log.push(`saved ${name}`)) });
+        const run = job.start({ ...form, contents: { ...ALL_CONTENTS, report: false } }, session);
+        await settle();
+        await h.seen.options!.onChunk!(csv);
+        h.download.resolve({ ...result, streamed: true });
+        await run;
+        expect(job.state).toMatchObject({ s: 'done', missing: [] });
+        expect(h.log.some((line) => /^saved LJ2_.*\.zip$/.test(line))).toBe(true);
+        const entries = readZip(new Uint8Array(await saved!.arrayBuffer()));
+        expect(entries.map((entry) => entry.name)).toEqual(['raw_volts.csv', 'calibrated.csv', 'calibration.json']);
+    });
+
+    it('discards the file when a .zip is cancelled while downloading or while building', async () => {
+        const downloading = harness();
+        const first = downloading.job.start({ ...form, contents: ALL_CONTENTS }, session);
+        downloading.picked.resolve({ createWritable: async () => downloading.writable });
+        await settle();
+        await downloading.seen.options!.onChunk!(csv);
+        downloading.job.cancel();
+        await first;
+        await settle();
+        expect(downloading.job.state).toEqual({ s: 'form' });
+        expect(downloading.log).toContain('file discarded');
+        expect(downloading.log).not.toContain('file closed');
+
+        const building = harness();
+        // The first write after the download ends cancels the job, as a click on Cancel would.
+        let cancelAt = Number.POSITIVE_INFINITY;
+        const write = building.writable.write;
+        building.writable.write = async (data) => {
+            await write(data);
+            if (building.written.length >= cancelAt) building.job.cancel();
+        };
+        const second = building.job.start({ ...form, contents: ALL_CONTENTS }, session);
+        building.picked.resolve({ createWritable: async () => building.writable });
+        await settle();
+        await building.seen.options!.onChunk!(csv);
+        cancelAt = building.written.length + 1;
+        building.download.resolve({ ...result, streamed: true });
+        await second;
+        await settle();
+        expect(building.job.state).toEqual({ s: 'form' });
+        expect(building.log).toContain('file discarded');
+        expect(building.log).not.toContain('file closed');
+    });
+
+    it('needs no exporter for the calibration alone, and refuses a range too long to process', async () => {
+        const h = harness();
+        const run = h.job.start({ ...form, contents: { report: false, calibrated: false, raw: false, calibration: true } }, session);
+        h.picked.resolve({ createWritable: async () => h.writable });
+        await run;
+        expect(h.log.filter((line) => !line.startsWith('pick'))).toEqual(['file closed']);
+        expect(readZip(joined(h.written)).map((entry) => entry.name)).toEqual(['calibration.json']);
+
+        const long = harness();
+        await long.job.start({ ...form, end: '2026-01-03T00:00:00', contents: ALL_CONTENTS }, session);
+        expect(long.job.state).toEqual({ s: 'form', error: 'Range too long for a report: shorten to under 100 min' });
+        expect(long.log).toEqual([]);
+        // 30 minutes of two channels at 1 kHz: fine for a file, too much to build in memory.
+        const memory = harness({ picker: false });
+        await memory.job.start({ ...form, end: '2026-01-01T00:30:00', contents: ALL_CONTENTS }, session);
+        expect(memory.job.state).toEqual({ s: 'form', error: 'Range too long for a report in this browser: shorten to under 16 min' });
+        expect(memory.log.some((line) => line.startsWith('connect'))).toBe(false);
+
+        await h.job.start({ ...form, contents: { report: false, calibrated: false, raw: false, calibration: false } }, session);
+        expect(h.job.state).toEqual({ s: 'form', error: 'Choose what to download' });
     });
 });

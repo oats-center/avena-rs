@@ -33,7 +33,8 @@ type ShowSaveFilePicker = (options: {
 }) => Promise<SaveFileHandle>;
 
 /**
- * Opens the browser's save dialog for a CSV file, if the browser has one.
+ * Opens the browser's save dialog for a CSV file (or a ZIP archive, when the suggested
+ * name ends in `.zip`), if the browser has one.
  *
  * Must be called synchronously from a user gesture (a click or submit handler, before
  * any `await`), or the browser refuses it.
@@ -46,10 +47,24 @@ type ShowSaveFilePicker = (options: {
 export function pickSaveFile(suggestedName: string, scope: unknown = globalThis): Promise<SaveFileHandle> | null {
     const picker = (scope as { showSaveFilePicker?: ShowSaveFilePicker } | undefined)?.showSaveFilePicker;
     if (typeof picker !== 'function') return null;
+    const zip = suggestedName.toLowerCase().endsWith('.zip');
     return picker.call(scope, {
         suggestedName,
-        types: [{ description: 'CSV file', accept: { 'text/csv': ['.csv'] } }]
+        types: [
+            zip
+                ? { description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }
+                : { description: 'CSV file', accept: { 'text/csv': ['.csv'] } }
+        ]
     });
+}
+
+/**
+ * Tells whether the browser has a save dialog, so a download can be streamed to a file.
+ *
+ * @param scope - Object holding `showSaveFilePicker`; `window` unless a test passes one.
+ */
+export function hasSavePicker(scope: unknown = globalThis): boolean {
+    return typeof (scope as { showSaveFilePicker?: unknown } | undefined)?.showSaveFilePicker === 'function';
 }
 
 /**

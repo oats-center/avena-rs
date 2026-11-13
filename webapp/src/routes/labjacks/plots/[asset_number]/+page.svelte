@@ -102,7 +102,8 @@
     let exportDialog = $state.raw<{
         config: LabJackConfig;
         channels: number[];
-        ranges: { screen: { start: number; end: number }; capture: { start: number; end: number } | null };
+        ranges: { screen: { start: number; end: number }; capture: { start: number; end: number } | null; captureLabel?: string };
+        initial?: "screen" | "capture";
         job: ExportJob;
     } | null>(null);
     /** Most channels plotted at once: `PUBLIC_MAX_PLOT_CHANNELS`, else 2. */
@@ -438,9 +439,13 @@
      * is shown) ticked, and the range the plot shows: the capture on screen, else the
      * time window ending at the newest sample. "Last capture" is the newest finished
      * capture (see `Scope.captureInterval`), else one still being collected.
+     *
+     * @param captureIndex - Place of a capture in `scope.history` (the download button
+     *   beside its chip): the dialog then opens with that capture's interval chosen.
      */
-    function openExportModal() {
+    function openExportModal(captureIndex?: number) {
         if (!labjackConfig || !scope) return;
+        const record = captureIndex === undefined ? undefined : scope.history[captureIndex];
         const newest = Math.max(0, ...shown.map((channel) => channel.view.liveData.at(-1)?.timestamp ?? 0)) || Date.now();
         const last = scope.lastCapture;
         exportDialog = {
@@ -450,8 +455,10 @@
                 screen: frame
                     ? { start: frame.startTime, end: frame.endTime }
                     : { start: newest - scope.windowSec * 1000, end: newest },
-                capture: scope.captureInterval(0) ?? (last && { start: last.startTime, end: last.endTime })
+                capture: scope.captureInterval(captureIndex ?? 0) ?? (last && { start: last.startTime, end: last.endTime }),
+                ...(record && captureIndex ? { captureLabel: `Capture ${formatClock(record.triggerTime)}` } : {})
             },
+            ...(record ? { initial: "capture" as const } : {}),
             job: new ExportJob()
         };
     }
@@ -661,7 +668,7 @@ opens with the range the plot shows and the shown channels.
                     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="10" height="8" rx="1.5"/><path d="M12 8l4-2v6l-4-2"/></svg>
                 </button>
             {/if}
-            <button id="download-open" type="button" class="btn-main" onclick={openExportModal} disabled={connectionState !== "connected"}>
+            <button id="download-open" type="button" class="btn-main" onclick={() => openExportModal()} disabled={connectionState !== "connected"}>
                 <svg aria-hidden="true" width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 8L9 11.5 12.5 8M3 14.5h12"/></svg>
                 Download
             </button>
@@ -876,6 +883,14 @@ opens with the range the plot shows and the shown channels.
                                 class="h-9 shrink-0 rounded-lg border border-edge px-3 text-muted disabled:opacity-40 aria-pressed:bg-secondary aria-pressed:text-base-content"
                                 onclick={() => scope.view(index)}
                             >{formatClock(record.triggerTime)}</button>
+                            <button
+                                type="button"
+                                data-capture-download={index}
+                                aria-label="Download capture {formatClock(record.triggerTime)}"
+                                class="-ml-1 grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-edge text-muted hover:text-base-content disabled:opacity-40"
+                                disabled={connectionState !== "connected"}
+                                onclick={() => openExportModal(index)}
+                            ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 8L9 11.5 12.5 8M3 14.5h12"/></svg></button>
                         {/each}
                     </div>
                 {/if}

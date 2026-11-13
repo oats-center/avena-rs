@@ -1,5 +1,15 @@
 <script lang="ts">
     import { onMount } from "svelte";
+    import {
+        ALL_CONTENTS,
+        estimateSamples,
+        isZip,
+        MEMORY_CAP_SAMPLES,
+        needsData,
+        PROCESS_CAP_SAMPLES,
+        tooLongMessage,
+        type BundleContents
+    } from "$lib/bundle/bundle";
     import { readSession } from "$lib/config-store";
     import type { LabJackConfig } from "$lib/labjack-config";
     import type { ExportJob } from "$lib/plot/export-job.svelte";
@@ -10,6 +20,7 @@
         recentDataReadyAt,
         shortTimeZone
     } from "$lib/plot/export-form";
+    import { hasSavePicker } from "$lib/plot/export-sink";
     import { plotChannels } from "$lib/plot/units";
 
     /** A time range in Unix ms. */
@@ -24,41 +35,74 @@
         config: LabJackConfig;
         /** Channels ticked when the dialog opens. */
         channels: Iterable<number>;
-        /** What the plot shows, and the window of the last trigger capture, if any. */
-        ranges: { screen: Range; capture: Range | null };
+        /**
+         * What the plot shows, and the window of a trigger capture, if any: the last
+         * one unless `captureLabel` names another.
+         */
+        ranges: { screen: Range; capture: Range | null; captureLabel?: string };
+        /** Preset the dialog opens with. Default: what the plot shows. */
+        initial?: "screen" | "capture";
         /** The export this dialog starts and shows. */
         job: ExportJob;
         /** Called on Close, Cancel, Escape or a backdrop click while idle. */
         onclose: () => void;
     }
 
-    let { config, channels, ranges, job, onclose }: Props = $props();
+    let { config, channels, ranges, initial = "screen", job, onclose }: Props = $props();
 
     /** Range presets: what the plot shows, the last capture, or a span ending now. */
     const presets = [
         { id: "screen", label: "On screen", range: () => ranges.screen },
-        { id: "capture", label: "Last capture", range: () => ranges.capture },
+        { id: "capture", label: ranges.captureLabel ?? "Last capture", range: () => ranges.capture },
         { id: "5m", label: "5 min", range: () => ({ start: Date.now() - 300_000, end: Date.now() }) },
         { id: "1h", label: "1 h", range: () => ({ start: Date.now() - 3_600_000, end: Date.now() }) }
     ];
 
     let dialog: HTMLDialogElement;
-    const initial = exportRangeInputs(ranges.screen.start, ranges.screen.end);
+    const first = initial === "capture" && ranges.capture ? ranges.capture : ranges.screen;
+    const firstInputs = exportRangeInputs(first.start, first.end);
     /** Start as a `datetime-local` value (`YYYY-MM-DDTHH:mm:ss`, local time). */
-    let start = $state(initial.start);
+    let start = $state(firstInputs.start);
     /** End as a `datetime-local` value. */
-    let end = $state(initial.end);
+    let end = $state(firstInputs.end);
     /** Preset the times came from; `""` once they were typed. */
-    let preset = $state("screen");
+    let preset = $state<string>(first === ranges.capture ? "capture" : "screen");
     /** Ticked channels. */
     let selected = $state.raw(new Set(channels));
     /** True when a channel has noise filters; the filtered-values box then shows, ticked. */
     const hasFilters = Object.keys(config.sensor_settings.filters ?? {}).length > 0;
     let includeFiltered = $state(hasFilters);
 
+    /** The files of the download, with the box each one has in the checklist. */
+    const contentOptions: { key: keyof BundleContents; label: string }[] = [
+        { key: "report", label: "Report" },
+        { key: "calibrated", label: "Calibrated data" },
+        { key: "raw", label: "Raw data" },
+        { key: "calibration", label: "Calibration" }
+    ];
+    /** What is ticked in the checklist. */
+    let ticked = $state<BundleContents>({ ...ALL_CONTENTS });
+    /** Most samples that can be processed: fewer where the .zip is built in memory. */
+    const inMemory = !hasSavePicker();
+    const cap = inMemory ? MEMORY_CAP_SAMPLES : PROCESS_CAP_SAMPLES;
+    /** Why the report and calibrated data cannot be made for this range, if so. */
+    const tooLong = $derived.by(() => {
+        const seconds = (new Date(end).getTime() - new Date(start).getTime()) / 1000;
+        const rate = config.sensor_settings.scan_rate_hz;
+        return estimateSamples(rate, seconds, selected.size) > cap ? tooLongMessage(cap, rate, selected.size, inMemory) : null;
+    });
+    /** What the download will hold: the ticked files that can be made. */
+    const contents = $derived<BundleContents>({
+        report: ticked.report && !tooLong,
+        calibrated: ticked.calibrated && !tooLong,
+        raw: ticked.raw,
+        calibration: ticked.calibration
+    });
+    const nothing = $derived(!needsData(contents) && !contents.calibration);
+
     const view = $derived(job.state);
     /** True from the save dialog until the download ends; the form is locked. */
-    const exporting = $derived(view.s === "picking" || view.s === "running");
+    const exporting = $derived(view.s === "picking" || view.s === "running" || view.s === "building");
     /** When the end of the range leaves the archive file still being written, if it has not. */
     const readyAt = $derived(recentDataReadyAt(new Date(end).getTime(), Date.now(), config.rotate_secs));
     /** The one line under the form: an error, missing channels, progress, or the archive delay. */
@@ -67,6 +111,7 @@
         const missing = view.s === "running" ? view.warning : view.s === "done" ? missingChannelsWarning(view.missing) : "";
         if (missing) return { text: missing, tone: "text-warning" };
         if (view.s === "running") return { text: formatBytes(view.received), tone: "text-soft" };
+        if (view.s === "building") return { text: "Building .zip", tone: "text-soft" };
         if (readyAt) return { text: `Recent data appears after ${readyAt}`, tone: "text-muted" };
         return null;
     });
@@ -104,7 +149,7 @@
      */
     async function submit(event: Event) {
         event.preventDefault();
-        await job.start({ config, start, end, channels: selected, includeFiltered }, readSession());
+        await job.start({ config, start, end, channels: selected, includeFiltered, contents }, readSession());
         if (job.state.s === "done" && job.state.missing.length === 0) onclose();
     }
 
@@ -113,10 +158,13 @@
 
 <!--
 @component
-Download dialog of the plot page: range presets (what the plot shows, the last trigger
+Download dialog of the plot page: range presets (what the plot shows, a trigger
 capture, the last 5 minutes or hour), start and end to the second in the browser's
-time zone, the channels, and whether to include filtered values (shown when a channel
-has noise filters). One line under the form shows an error, the channels without
+time zone, the channels, whether to include filtered values (shown when a channel
+has noise filters), and what the download holds (report, calibrated data, raw data,
+calibration; all at first). Raw data alone is the exporter's `.csv`; anything else is a
+`.zip`. A range with too many samples to process leaves only raw data and calibration,
+and one line says how short it has to be. One line under the form shows an error, the channels without
 samples, the bytes received while downloading, or when data still in the open archive
 file can be exported. The form values live here; the export itself and its state live
 in the `ExportJob` passed in. After a download that found no samples for some channels
@@ -215,6 +263,28 @@ the dialog stays open and names them. While downloading, only Cancel closes it.
             {/if}
         </section>
 
+        <section class="panel flex flex-col px-3 py-2" aria-label="Contents">
+            <div class="flex flex-wrap gap-x-6">
+                {#each contentOptions as option}
+                    {@const blocked = tooLong !== null && (option.key === "report" || option.key === "calibrated")}
+                    <label class="flex min-h-11 cursor-pointer items-center gap-3 px-1 text-sm {blocked ? 'text-muted' : ''}">
+                        <input
+                            id="export-content-{option.key}"
+                            type="checkbox"
+                            class="h-[18px] w-[18px] accent-primary"
+                            checked={contents[option.key]}
+                            onchange={(event) => (ticked = { ...ticked, [option.key]: event.currentTarget.checked })}
+                            disabled={exporting || blocked}
+                        />
+                        {option.label}
+                    </label>
+                {/each}
+            </div>
+            {#if tooLong}
+                <span id="export-content-note" class="num px-1 pb-2 text-[13px] text-muted">{tooLong}</span>
+            {/if}
+        </section>
+
         <div class="flex flex-wrap items-center justify-end gap-3">
             {#if note}
                 <span id="export-note" class="num mr-auto text-sm {note.tone}" role="status">{note.text}</span>
@@ -222,9 +292,9 @@ the dialog stays open and names them. While downloading, only Cancel closes it.
             <button id="export-close" type="button" class="btn-line" onclick={onclose}>
                 {exporting ? "Cancel" : "Close"}
             </button>
-            <button id="export-download" type="submit" class="btn-main h-12 px-5" disabled={exporting}>
+            <button id="export-download" type="submit" class="btn-main h-12 px-5" disabled={exporting || nothing}>
                 <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 8L9 11.5 12.5 8M3 14.5h12"/></svg>
-                Download .csv
+                Download {isZip(contents) ? ".zip" : ".csv"}
             </button>
         </div>
     </form>

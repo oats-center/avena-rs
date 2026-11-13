@@ -59,6 +59,27 @@ export function deflectionAvailable(triggerMode: boolean, windowSec: number): bo
 }
 
 /**
+ * Frequency a geophone's response is corrected down to: {@link FLOOR_HZ}, or its own
+ * natural frequency when that is lower.
+ *
+ * @param f0 - Natural frequency of the geophone, Hz.
+ */
+export function correctionFloorHz(f0: number): number {
+    return Math.min(FLOOR_HZ, f0);
+}
+
+/**
+ * Tells whether the response correction runs at a sample rate: only at four times the
+ * corner frequencies or more.
+ *
+ * @param fs - Sample rate, Hz.
+ * @param f0 - Natural frequency of the geophone, Hz.
+ */
+export function correctionRuns(fs: number, f0: number): boolean {
+    return fs >= 4 * Math.max(f0, correctionFloorHz(f0));
+}
+
+/**
  * Response correction of one geophone channel in the live path.
  *
  * Every point about to enter the channel's buffer is corrected in place: `value`, and
@@ -117,9 +138,9 @@ export class LiveResponseCorrection {
         if (intervalMs !== this.intervalMs) {
             this.intervalMs = intervalMs;
             const fs = 1000 / intervalMs;
-            const floor = Math.min(FLOOR_HZ, this.f0);
+            const floor = correctionFloorHz(this.f0);
             const make = () => new ResponseFilter(responseCorrection(fs, this.f0, this.damping, floor, FLOOR_DAMPING));
-            this.filters = fs >= 4 * Math.max(this.f0, floor) ? [make(), make()] : null;
+            this.filters = correctionRuns(fs, this.f0) ? [make(), make()] : null;
             this.reset();
         }
         if (!this.filters) return;

@@ -1,5 +1,6 @@
 /**
- * One CSV export of the plot page, from the form to the saved file.
+ * One download of the plot page, from the form to the saved file: the exporter's plain
+ * CSV, or a `.zip` bundle built around it (see `../bundle/bundle.ts`).
  *
  * An export runs on a NATS connection of its own, not the session's shared one, so
  * megabytes of CSV never queue in front of live data and closing the export never
@@ -8,7 +9,20 @@
  *
  * @module
  */
-import { downloadExportViaNats } from '../exporter';
+import {
+    BundleBuilder,
+    bundleFileName,
+    estimateSamples,
+    isZip,
+    MEMORY_CAP_SAMPLES,
+    needsData,
+    needsProcessing,
+    PROCESS_CAP_SAMPLES,
+    RAW_ONLY,
+    tooLongMessage,
+    type BundleContents
+} from '../bundle/bundle';
+import { downloadExportViaNats, type ExportRequestPayload } from '../exporter';
 import type { Session } from '../config-store';
 import type { LabJackConfig } from '../labjack-config';
 import { closeQuietly, connect } from '../nats.svelte';
@@ -30,12 +44,14 @@ import {
  * - `picking`: the browser's save dialog is open.
  * - `running`: CSV is arriving; `received` bytes so far, and `warning` once the
  *   exporter has named channels without samples.
+ * - `building`: the CSV has arrived; the rest of a `.zip` is being worked out and written.
  * - `done`: the file is saved; `missing` lists the requested channels without samples.
  */
 export type ExportState =
     | { s: 'form'; error?: string }
     | { s: 'picking' }
     | { s: 'running'; received: number; warning?: string }
+    | { s: 'building' }
     | { s: 'done'; size: number; missing: number[] };
 
 /** What the export form asks for. */
@@ -50,6 +66,8 @@ export interface ExportForm {
     channels: Iterable<number>;
     /** Ask for a `filtered_value` column, computed with the config's filters. */
     includeFiltered: boolean;
+    /** What to put in the download. Default: the raw CSV alone. */
+    contents?: BundleContents;
 }
 
 /** Browser and network functions an {@link ExportJob} uses; tests replace them. */
@@ -84,7 +102,9 @@ export class ExportJob {
      * is then written to the chosen file before it is acknowledged (see
      * `runAndSaveExport`). Without a save dialog (Firefox, Safari) the finished CSV is
      * saved through a download link. A cancelled or failed export discards what was
-     * written.
+     * written. With more than the raw data in `form.contents`, the download is a `.zip`
+     * (see `bundle` below), refused before it starts when the range holds more
+     * samples than can be processed.
      *
      * The request goes to `<root>.<site>.<box>.<source>.export.request`. The outcome
      * is in {@link ExportJob.state}; the promise does not reject. A call while an
@@ -97,6 +117,11 @@ export class ExportJob {
     async start(form: ExportForm, session: Session | null): Promise<void> {
         if (this.abort) return;
         const { config } = form;
+        const contents = form.contents ?? RAW_ONLY;
+        if (!needsData(contents) && !contents.calibration) {
+            this.state = { s: 'form', error: 'Choose what to download' };
+            return;
+        }
         const request = buildExportRequest(
             config,
             form.start,
@@ -113,14 +138,30 @@ export class ExportJob {
             return;
         }
 
+        const { payload } = request;
+        const zip = isZip(contents);
+        const rate = config.sensor_settings.scan_rate_hz;
+        const seconds = (Date.parse(payload.end) - Date.parse(payload.start)) / 1000;
+        const samples = needsProcessing(contents) ? estimateSamples(rate, seconds, payload.channels.length) : 0;
+        if (samples > PROCESS_CAP_SAMPLES) {
+            this.state = { s: 'form', error: tooLongMessage(PROCESS_CAP_SAMPLES, rate, payload.channels.length, false) };
+            return;
+        }
+        const fileName = zip ? bundleFileName(config.labjack_name, payload.start, payload.end) : suggestedExportFileName(payload);
+
         // Before any await: the save dialog needs the user's click.
         let picking: ReturnType<typeof pickSaveFile> = null;
         try {
-            picking = this.deps.pick(suggestedExportFileName(request.payload));
+            picking = this.deps.pick(fileName);
         } catch (err) {
             console.error('Save dialog unavailable, falling back to a download link:', err);
         }
-        const connecting = this.deps.connect(session.server, session.creds);
+        // Without a file to stream into, the archive is built in memory.
+        if (!picking && samples > MEMORY_CAP_SAMPLES) {
+            this.state = { s: 'form', error: tooLongMessage(MEMORY_CAP_SAMPLES, rate, payload.channels.length, true) };
+            return;
+        }
+        const connecting = needsData(contents) ? this.deps.connect(session.server, session.creds) : Promise.resolve(null);
         const abort = new AbortController();
         this.abort = abort;
         this.state = picking ? { s: 'picking' } : { s: 'running', received: 0 };
@@ -132,6 +173,12 @@ export class ExportJob {
                 if (abort.signal.aborted) return;
                 writable = await handle.createWritable();
                 this.state = { s: 'running', received: 0 };
+            }
+
+            if (zip) {
+                const built = await this.bundle(form, contents, payload, fileName, writable, connecting, abort.signal);
+                this.state = { s: 'done', size: built.size, missing: built.missing };
+                return;
             }
 
             let warning: string | undefined;
@@ -168,6 +215,82 @@ export class ExportJob {
         } finally {
             connecting.then(closeQuietly);
             if (this.abort === abort) this.abort = null;
+        }
+    }
+
+    /**
+     * Downloads the CSV into a `.zip` bundle and saves it.
+     *
+     * Each chunk goes through the builder (into `raw_volts.csv` and the sample arrays)
+     * before it is acknowledged. With a file, the archive is written to it as it is
+     * made; without one its bytes are collected and saved through a download link at
+     * the end. If anything fails or the export is cancelled, the file is aborted, which
+     * discards what was written, and nothing is saved.
+     *
+     * @returns Size of the archive and the channels without samples.
+     */
+    private async bundle(
+        form: ExportForm,
+        contents: BundleContents,
+        payload: ExportRequestPayload,
+        fileName: string,
+        writable: SaveFileWritable | null,
+        connecting: Promise<Awaited<ReturnType<typeof connect>>>,
+        signal: AbortSignal
+    ): Promise<{ size: number; missing: number[] }> {
+        const { config } = form;
+        // Bytes of the archive when there is no file, folded into Blob parts every 8 MiB.
+        const parts: Blob[] = [];
+        let pending: Uint8Array[] = [];
+        let pendingBytes = 0;
+        const collect = async (bytes: Uint8Array) => {
+            pending.push(bytes);
+            pendingBytes += bytes.byteLength;
+            if (pendingBytes < 8 * 1024 * 1024) return;
+            parts.push(new Blob(pending as BlobPart[]));
+            pending = [];
+            pendingBytes = 0;
+        };
+        const builder = new BundleBuilder({
+            config,
+            channels: payload.channels,
+            startIso: payload.start,
+            endIso: payload.end,
+            contents,
+            write: writable ? (bytes) => writable.write(bytes) : collect,
+            signal,
+            maxSamples: writable ? PROCESS_CAP_SAMPLES : MEMORY_CAP_SAMPLES
+        });
+        try {
+            let missing: number[] = [];
+            if (needsData(contents)) {
+                const service = await connecting;
+                signal.throwIfAborted();
+                if (!service) throw new Error('Failed to connect to NATS server for the export');
+                let warning: string | undefined;
+                const result = await this.deps.download(service, archiveExportRequestSubject(config), payload, {
+                    signal,
+                    onProgress: (received) => {
+                        this.state = { s: 'running', received, warning };
+                    },
+                    onSummary: (channels) => {
+                        warning = missingChannelsWarning(channels) || undefined;
+                        if (this.state.s === 'running') this.state = { ...this.state, warning };
+                    },
+                    onChunk: (data) => builder.push(data)
+                });
+                missing = result.missingChannels;
+            }
+            signal.throwIfAborted();
+            this.state = { s: 'building' };
+            const built = await builder.finish();
+            signal.throwIfAborted();
+            if (writable) await writable.close();
+            else this.deps.saveBlob(new Blob([...parts, ...(pending as BlobPart[])], { type: 'application/zip' }), fileName);
+            return { size: built.bytes, missing };
+        } catch (err) {
+            await writable?.abort(err).catch((abortErr) => console.error('Error discarding the download file:', abortErr));
+            throw err;
         }
     }
 

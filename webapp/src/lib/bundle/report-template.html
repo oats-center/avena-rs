@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #fcfcfb; --panel: #ffffff; --text: #0b0b0b; --text2: #52514e; --muted: #7a7973;
+    --grid: #e6e5e1; --line: #dcdbd6; --band: #efeeea; --focus: #2a78d6;
+    --s0: #2a78d6; --s1: #eb6834; --s2: #1baf7a; --s3: #6250d6; --s4: #d1418f; --s5: #a87b00; --s6: #0f8fa3; --s7: #7a7973;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface: #1a1a19; --panel: #212120; --text: #f0efec; --text2: #c3c2b7; --muted: #8f8e86;
+      --grid: #2e2e2c; --line: #3a3a37; --band: #2a2a28; --focus: #3987e5;
+      --s0: #3987e5; --s1: #d95926; --s2: #199e70; --s3: #9085e9; --s4: #e062a8; --s5: #c99a1a; --s6: #2bb3c7; --s7: #a3a29a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--surface); color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 18px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+  .meta { color: var(--text2); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; margin-bottom: 16px; }
+  .seg { display: inline-flex; max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  .seg button, .btn {
+    appearance: none; border: 0; border-right: 1px solid var(--line); background: transparent; color: var(--text2);
+    font: inherit; padding: 7px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; min-height: 36px;
+    white-space: nowrap; flex: none;
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button:hover, .btn:hover { color: var(--text); background: var(--band); }
+  .seg button[aria-pressed="true"] { color: var(--text); background: var(--band); font-weight: 600; box-shadow: inset 0 -2px 0 var(--text); }
+  .seg button:focus-visible, .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  #chans button[aria-pressed="false"] .dot { opacity: 0.25; }
+  .btn { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
+
+  .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  .tile .k { color: var(--text2); font-size: 12px; }
+  .tile .v { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .v span { font-size: 14px; font-weight: 500; color: var(--text2); margin-left: 3px; }
+  .tile .s { color: var(--muted); font-size: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .chart { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 6px 4px; margin-bottom: 12px; }
+  .ch { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; padding: 0 8px 4px; min-height: 22px; }
+  .ct { font-size: 12px; color: var(--text); }
+  .cr { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; }
+  .cr b { color: var(--text); font-weight: 600; margin-right: 8px; }
+  .cr i { font-style: normal; margin-left: 10px; white-space: nowrap; }
+  canvas { display: block; width: 100%; height: 230px; touch-action: pan-y; cursor: crosshair; }
+
+  .tablewrap { margin-top: 22px; overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 14px; text-align: right; border-top: 1px solid var(--grid); white-space: nowrap; }
+  thead th { border-top: 0; }
+  th { color: var(--text2); font-weight: 500; font-size: 12px; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  td .d { color: var(--muted); font-size: 12px; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--band); }
+  tbody tr.sel { background: var(--band); box-shadow: inset 3px 0 0 var(--text); }
+  td.dim { opacity: 0.45; }
+  .none { padding: 18px 14px; color: var(--text2); }
+  footer { color: var(--muted); font-size: 12px; margin-top: 14px; }
+
+  @media (max-width: 760px) {
+    .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .tile .v { font-size: 18px; }
+    canvas { height: 190px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="title"></h1>
+    <div class="meta" id="meta"></div>
+  </header>
+
+  <div class="controls">
+    <div class="seg" id="events" role="group" aria-label="Event"></div>
+    <div class="seg" id="chans" role="group" aria-label="Channels"></div>
+    <button type="button" class="btn" id="reset" hidden>Reset zoom</button>
+  </div>
+
+  <section class="tiles" id="tiles" aria-live="polite"></section>
+  <div id="plots"></div>
+
+  <div class="tablewrap">
+    <table id="table">
+      <thead id="thead"></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+    <div class="none" id="none" hidden>No events</div>
+  </div>
+  <footer id="foot"></footer>
+</main>
+
+<script type="application/json" id="data">__DATA__</script>
+<script>
+(function () {
+  "use strict";
+  var D = JSON.parse(document.getElementById("data").textContent);
+  var $ = function (id) { return document.getElementById(id); };
+  var NAMES = D.channels;
+  var shownEvents = D.events.length ? D.events : (D.overview ? [D.overview] : []);
+  var state = { ev: 0, hidden: {}, x: null, hover: null };
+  var charts = [];
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; });
+  }
+  function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+  function colour(i) { return cssVar("--s" + (i % 8)); }
+  function num(x) {
+    if (x === null || x === undefined || x !== x) return "–";
+    var a = Math.abs(x);
+    if (a >= 1000) return x.toFixed(0);
+    if (a >= 100) return x.toFixed(1);
+    if (a >= 10) return x.toFixed(2);
+    if (a >= 1) return x.toFixed(3);
+    return a === 0 ? "0" : x.toPrecision(3);
+  }
+  function inZone(ms, how, options) {
+    var o = options; o.timeZone = D.timeZone;
+    try { return new Date(ms)[how]("en-GB", o); } catch (e) { delete o.timeZone; return new Date(ms)[how]("en-GB", o); }
+  }
+  function clock(ms) { return inZone(ms, "toLocaleTimeString", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }); }
+  function day(ms) { return inZone(ms, "toLocaleDateString", { day: "numeric", month: "short", year: "numeric" }); }
+
+  /* ---- chart ---- */
+  var M = { l: 56, r: 12, t: 6, b: 22 };
+
+  function niceStep(span, count) {
+    var raw = span / Math.max(1, count), mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), f = raw / mag;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
+  }
+  function tickText(v, step) {
+    var d = Math.max(0, Math.min(6, -Math.floor(Math.log(step) / Math.LN10 + 1e-9)));
+    return (Math.abs(v) < step / 1e6 ? 0 : v).toFixed(d);
+  }
+  function fullRange() {
+    var lo = Infinity, hi = -Infinity;
+    charts.forEach(function (c) {
+      c.plot.series.forEach(function (s) {
+        if (!s.y.length) return;
+        lo = Math.min(lo, s.t0); hi = Math.max(hi, s.t0 + s.dt * (s.y.length - 1));
+      });
+    });
+    if (!(hi > lo)) { lo = isFinite(lo) ? lo - 0.5 : 0; hi = lo + 1; }
+    return [lo, hi];
+  }
+  function xRange() { return state.x || fullRange(); }
+
+  function Chart(host, plot) {
+    var self = this;
+    this.plot = plot;
+    this.drag = null;
+    var el = document.createElement("div");
+    el.className = "chart";
+    el.innerHTML = '<div class="ch"><span class="ct"></span><span class="cr"></span></div><canvas></canvas>';
+    el.querySelector(".ct").textContent = plot.title ? plot.title + " (" + plot.unit + ")" : plot.unit;
+    this.read = el.querySelector(".cr");
+    this.canvas = el.querySelector("canvas");
+    host.appendChild(el);
+    var c = this.canvas;
+    function px(e) { return e.clientX - c.getBoundingClientRect().left; }
+    c.addEventListener("pointerdown", function (e) {
+      if (e.button) return;
+      self.drag = { a: px(e), b: px(e) };
+      state.hover = self.toX(px(e));
+      try { c.setPointerCapture(e.pointerId); } catch (err) {}
+      drawAll();
+    });
+    c.addEventListener("pointermove", function (e) {
+      if (self.drag) { self.drag.b = px(e); self.draw(); return; }
+      state.hover = self.toX(px(e));
+      drawAll();
+    });
+    function up(e) {
+      var d = self.drag;
+      self.drag = null;
+      if (d && Math.abs(d.b - d.a) > 6) {
+        var r = xRange(), a = self.toX(Math.min(d.a, d.b)), b = self.toX(Math.max(d.a, d.b));
+        a = Math.max(r[0], a); b = Math.min(r[1], b);
+        if (b > a) { state.x = [a, b]; state.hover = null; }
+      }
+      if (e.pointerType !== "mouse") state.hover = null;
+      syncReset();
+      drawAll();
+    }
+    c.addEventListener("pointerup", up);
+    c.addEventListener("pointercancel", function () { self.drag = null; state.hover = null; drawAll(); });
+    c.addEventListener("pointerleave", function () { if (!self.drag) { state.hover = null; drawAll(); } });
+    c.addEventListener("dblclick", resetZoom);
+  }
+  Chart.prototype.toX = function (pixel) {
+    var r = xRange(), w = this.canvas.clientWidth - M.l - M.r;
+    return r[0] + (Math.max(0, Math.min(w, pixel - M.l)) / Math.max(1, w)) * (r[1] - r[0]);
+  };
+  Chart.prototype.draw = function () {
+    var c = this.canvas, w = c.clientWidth, h = c.clientHeight, ratio = window.devicePixelRatio || 1;
+    if (!w || !h) return;
+    if (c.width !== Math.round(w * ratio) || c.height !== Math.round(h * ratio)) {
+      c.width = Math.round(w * ratio); c.height = Math.round(h * ratio);
+    }
+    var g = c.getContext("2d");
+    g.setTransform(ratio, 0, 0, ratio, 0, 0);
+    g.clearRect(0, 0, w, h);
+    var pw = w - M.l - M.r, ph = h - M.t - M.b, xr = xRange();
+    var series = this.plot.series.filter(function (s) { return !state.hidden[s.c]; });
+    var text2 = cssVar("--text2"), grid = cssVar("--grid"), line = cssVar("--line");
+
+    // The visible index range of each series, and the y range over them.
+    var lo = Infinity, hi = -Infinity;
+    var spans = series.map(function (s) {
+      var i0 = Math.max(0, Math.floor((xr[0] - s.t0) / s.dt)), i1 = Math.min(s.y.length - 1, Math.ceil((xr[1] - s.t0) / s.dt));
+      for (var i = i0; i <= i1; i++) { var y = s.y[i]; if (y !== null) { if (y < lo) lo = y; if (y > hi) hi = y; } }
+      return [i0, i1];
+    });
+    if (!isFinite(lo)) { lo = -1; hi = 1; }
+    var padY = (hi - lo) * 0.07 || Math.abs(hi) * 0.1 || 1;
+    lo -= padY; hi += padY;
+    var X = function (x) { return M.l + ((x - xr[0]) / (xr[1] - xr[0])) * pw; };
+    var Y = function (y) { return M.t + (1 - (y - lo) / (hi - lo)) * ph; };
+
+    g.font = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    g.lineWidth = 1;
+    g.textBaseline = "middle"; g.textAlign = "right";
+    var ys = niceStep(hi - lo, Math.max(2, Math.floor(ph / 44)));
+    for (var v = Math.ceil(lo / ys) * ys; v <= hi; v += ys) {
+      var yy = Math.round(Y(v)) + 0.5;
+      g.strokeStyle = Math.abs(v) < ys / 1e6 ? line : grid;
+      g.beginPath(); g.moveTo(M.l, yy); g.lineTo(M.l + pw, yy); g.stroke();
+      g.fillStyle = text2; g.fillText(tickText(v, ys), M.l - 7, yy);
+    }
+    g.textBaseline = "top"; g.textAlign = "center";
+    var xs = niceStep(xr[1] - xr[0], Math.max(2, Math.floor(pw / 90))), last = null;
+    for (var t = Math.ceil(xr[0] / xs) * xs; t <= xr[1] + xs * 1e-9; t += xs) {
+      var xx = Math.round(X(t)) + 0.5;
+      g.strokeStyle = grid;
+      g.beginPath(); g.moveTo(xx, M.t); g.lineTo(xx, M.t + ph); g.stroke();
+      last = [tickText(t, xs), xx];
+      g.fillStyle = text2; g.fillText(last[0], xx, M.t + ph + 6);
+    }
+    if (last) { g.textAlign = "left"; g.fillText(" s", last[1] + g.measureText(last[0]).width / 2, M.t + ph + 6); }
+    g.strokeStyle = line; g.strokeRect(M.l + 0.5, M.t + 0.5, pw - 1, ph - 1);
+
+    g.save();
+    g.beginPath(); g.rect(M.l, M.t, pw, ph); g.clip();
+    g.lineWidth = 1.4; g.lineJoin = "round";
+    series.forEach(function (s, k) {
+      var i0 = Math.max(0, spans[k][0] - 1), i1 = Math.min(s.y.length - 1, spans[k][1] + 1), pen = false;
+      g.strokeStyle = colour(s.c);
+      g.beginPath();
+      for (var i = i0; i <= i1; i++) {
+        var y = s.y[i];
+        if (y === null) { pen = false; continue; }
+        if (pen) g.lineTo(X(s.t0 + i * s.dt), Y(y)); else g.moveTo(X(s.t0 + i * s.dt), Y(y));
+        pen = true;
+      }
+      g.stroke();
+    });
+    if (this.drag) {
+      g.fillStyle = cssVar("--focus"); g.globalAlpha = 0.16;
+      g.fillRect(Math.min(this.drag.a, this.drag.b), M.t, Math.abs(this.drag.b - this.drag.a), ph);
+      g.globalAlpha = 1;
+    }
+    var html = "";
+    if (state.hover !== null && state.hover >= xr[0] && state.hover <= xr[1]) {
+      var hx = Math.round(X(state.hover)) + 0.5, unit = this.plot.unit;
+      g.strokeStyle = text2; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(hx, M.t); g.lineTo(hx, M.t + ph); g.stroke();
+      html = "<b>" + state.hover.toFixed(xr[1] - xr[0] < 2 ? 4 : 3) + " s</b>";
+      series.forEach(function (s) {
+        var i = Math.round((state.hover - s.t0) / s.dt);
+        if (i < 0 || i >= s.y.length || s.y[i] === null) return;
+        g.fillStyle = colour(s.c);
+        g.beginPath(); g.arc(X(s.t0 + i * s.dt), Y(s.y[i]), 3, 0, 2 * Math.PI); g.fill();
+        html += '<i><span class="dot" style="background:' + colour(s.c) + '"></span> ' + esc(NAMES[s.c].name) + " " + num(s.y[i]) + " " + esc(unit) + "</i>";
+      });
+    }
+    g.restore();
+    if (this.read.innerHTML !== html) this.read.innerHTML = html;
+  };
+
+  function drawAll() { charts.forEach(function (c) { c.draw(); }); }
+  function syncReset() { $("reset").hidden = !state.x; }
+  function resetZoom() { state.x = null; syncReset(); drawAll(); }
+
+  /* ---- page ---- */
+  function buildControls() {
+    $("events").hidden = D.events.length < 2;
+    $("events").innerHTML = D.events.map(function (e, i) {
+      return '<button type="button" data-ev="' + i + '" aria-pressed="' + (i === state.ev) + '">' + e.n + "</button>";
+    }).join("");
+    $("chans").innerHTML = NAMES.map(function (n, i) {
+      return '<button type="button" data-ch="' + i + '" aria-pressed="' + !state.hidden[i] + '"><span class="dot" style="background:' +
+        colour(i) + '"></span>' + esc(n.name) + "</button>";
+    }).join("");
+  }
+  function top(peaks, key) {
+    var best = -1;
+    peaks.forEach(function (p, i) {
+      if (state.hidden[i] || !NAMES[i].geophone || p[key] === null) return;
+      if (best < 0 || p[key] > peaks[best][key]) best = i;
+    });
+    return best;
+  }
+  function buildTiles() {
+    var e = D.events[state.ev], html = "";
+    if (e) {
+      html += '<div class="tile"><div class="k">Event ' + e.n + '</div><div class="v">' + clock(e.at) + '</div><div class="s">' + day(e.at) + "</div></div>";
+      var kv = top(e.peaks, "v"), kd = top(e.peaks, "d");
+      if (kv >= 0) html += '<div class="tile"><div class="k">Peak velocity</div><div class="v">' + num(e.peaks[kv].v) + "<span>mm/s</span></div><div class=\"s\">" + esc(NAMES[kv].name) + "</div></div>";
+      if (kd >= 0) html += '<div class="tile"><div class="k">Peak deflection</div><div class="v">' + num(e.peaks[kd].d) + "<span>µm</span></div><div class=\"s\">" + esc(NAMES[kd].name) + "</div></div>";
+    }
+    $("tiles").innerHTML = html;
+    $("tiles").hidden = !html;
+  }
+  function buildTable() {
+    $("table").hidden = D.events.length === 0;
+    $("none").hidden = D.events.length > 0;
+    $("thead").innerHTML = "<tr><th>Event</th><th>Time</th>" + NAMES.map(function (n) { return "<th>" + esc(n.name) + "</th>"; }).join("") + "</tr>";
+    $("tbody").innerHTML = D.events.map(function (e, i) {
+      return '<tr data-ev="' + i + '" class="' + (i === state.ev ? "sel" : "") + '"><td>' + e.n + "</td><td>" + clock(e.at) + "</td>" +
+        e.peaks.map(function (p, k) {
+          var cell = p.v === null ? "–" : num(p.v) + " " + esc(NAMES[k].unit);
+          if (NAMES[k].geophone) cell += '<br><span class="d">' + (p.d === null ? "–" : num(p.d) + " µm") + "</span>";
+          return '<td class="' + (state.hidden[k] ? "dim" : "") + '">' + cell + "</td>";
+        }).join("") + "</tr>";
+    }).join("");
+  }
+  function buildPlots() {
+    var host = $("plots"), e = shownEvents[state.ev];
+    host.innerHTML = "";
+    charts = e ? e.plots.map(function (p) { return new Chart(host, p); }) : [];
+  }
+  function update(rebuild) {
+    buildControls(); buildTiles(); buildTable();
+    if (rebuild) { state.x = null; state.hover = null; buildPlots(); }
+    syncReset();
+    drawAll();
+  }
+  function select(i) {
+    if (i === state.ev || i < 0 || i >= D.events.length) return;
+    state.ev = i;
+    update(true);
+  }
+
+  $("title").textContent = D.device;
+  document.title = D.device;
+  $("meta").textContent = [
+    day(D.startMs) + " " + clock(D.startMs) + " → " + clock(D.endMs) + " " + D.zone,
+    num(D.rateHz).replace(/\.0+$/, "") + " Hz",
+    D.range,
+    D.events.length + (D.events.length === 1 ? " event" : " events")
+  ].join(" · ");
+  $("foot").textContent = D.notes.join(" · ");
+
+  $("events").addEventListener("click", function (e) { var b = e.target.closest("button"); if (b) select(+b.dataset.ev); });
+  $("chans").addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) return;
+    state.hidden[b.dataset.ch] = !state.hidden[b.dataset.ch];
+    update(false);
+  });
+  $("tbody").addEventListener("click", function (e) { var tr = e.target.closest("tr"); if (tr) select(+tr.dataset.ev); });
+  $("reset").addEventListener("click", resetZoom);
+  document.addEventListener("keydown", function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "ArrowRight") select(state.ev + 1);
+    else if (e.key === "ArrowLeft") select(state.ev - 1);
+    else if (e.key === "Escape") resetZoom();
+  });
+  if (window.matchMedia) {
+    var scheme = window.matchMedia("(prefers-color-scheme: dark)");
+    var recolour = function () { update(false); };
+    if (scheme.addEventListener) scheme.addEventListener("change", recolour); else if (scheme.addListener) scheme.addListener(recolour);
+  }
+  window.addEventListener("resize", drawAll);
+  update(true);
+})();
+</script>
+</body>
+</html>
