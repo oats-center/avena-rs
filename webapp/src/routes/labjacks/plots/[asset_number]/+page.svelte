@@ -650,8 +650,8 @@ opens with the range the plot shows and the shown channels.
             {/if}
         </div>
         <div class="flex flex-wrap items-center gap-2">
-            <span id="connection-state" class="mr-2 flex items-center gap-2 text-[13px] {connectionColorClass(connectionState)}" role="status">
-                <span class="h-2 w-2 rounded-full bg-current"></span>{connectionLabel(connectionState)}
+            <span id="connection-state" class="mr-2 flex items-center gap-2 text-[13px] {connectionColorClass(connectionState, feed?.lagMs)}" role="status">
+                <span class="h-2 w-2 rounded-full bg-current"></span>{connectionLabel(connectionState, feed?.lagMs)}
             </span>
             {#if labjackConfig && !loading && !error && connectionState === "disconnected"}
                 <button id="reconnect" type="button" class="btn-line" title={feed?.lostReason} onclick={reconnect}>Reconnect</button>

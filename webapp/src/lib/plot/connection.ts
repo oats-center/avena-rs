@@ -42,13 +42,51 @@ export function nextConnectionState(current: LiveConnectionState, statusType: st
     }
 }
 
+/** Lag below this is not shown: batches arrive up to one batch period apart. */
+export const LAG_SHOWN_FROM_MS = 1000;
+
 /**
- * The one word shown for the connection state in the header.
+ * Measures how far the plotted data has fallen behind real time.
+ *
+ * The age of the newest sample (browser clock minus sample time) mixes real delay with
+ * the clock difference between this computer and the recorder. The smallest age seen
+ * since the last reset is taken as "caught up", so the lag is the age above that and
+ * the clock difference cancels. A feed that is already behind when it starts reads low
+ * by that starting delay.
+ */
+export class LagTracker {
+    private baselineMs = Infinity;
+
+    /**
+     * @param ageMs - Browser time minus the time of the newest sample, in ms.
+     * @returns Lag in ms, 0 or more.
+     */
+    update(ageMs: number): number {
+        if (!Number.isFinite(ageMs)) return 0;
+        this.baselineMs = Math.min(this.baselineMs, ageMs);
+        return ageMs - this.baselineMs;
+    }
+
+    /** Forgets the baseline, for a new connection or a restarted stream. */
+    reset(): void {
+        this.baselineMs = Infinity;
+    }
+}
+
+/** True when a connected feed is far enough behind to say so. */
+export function isBehind(state: LiveConnectionState, lagMs: number): boolean {
+    return state === 'connected' && lagMs >= LAG_SHOWN_FROM_MS;
+}
+
+/**
+ * The status shown for the connection in the header.
  *
  * @param state - Connection state.
- * @returns `Live`, `Connecting`, `Reconnecting` or `Offline`.
+ * @param lagMs - How far the plotted data is behind real time (see {@link LagTracker}).
+ * @returns `Live`, `Behind 12 s`, `Connecting`, `Reconnecting` or `Offline`.
  */
-export function connectionLabel(state: LiveConnectionState): string {
+export function connectionLabel(state: LiveConnectionState, lagMs = 0): string {
+    if (isBehind(state, lagMs)) return `Behind ${lagMs < 9950 ? (lagMs / 1000).toFixed(1) : Math.round(lagMs / 1000)} s`;
     switch (state) {
         case 'connected': return 'Live';
         case 'connecting': return 'Connecting';
@@ -62,8 +100,8 @@ export function connectionLabel(state: LiveConnectionState): string {
  *
  * @param state - Connection state.
  */
-export function connectionColorClass(state: LiveConnectionState): string {
-    if (state === 'connected') return 'text-success';
+export function connectionColorClass(state: LiveConnectionState, lagMs = 0): string {
+    if (state === 'connected') return isBehind(state, lagMs) ? 'text-warning' : 'text-success';
     if (state === 'disconnected') return 'text-error';
     return 'text-warning';
 }

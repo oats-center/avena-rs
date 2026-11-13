@@ -20,7 +20,7 @@ import type { NatsService } from '../nats.svelte';
 import { liveLabJackChannelSubject } from '../subjects';
 import { defaultWindowSec, requiredBufferPoints, snapshotKeepMs } from './channel';
 import { ChannelView } from './channel-view.svelte';
-import { nextConnectionState, type LiveConnectionState } from './connection';
+import { LagTracker, nextConnectionState, type LiveConnectionState } from './connection';
 import { latestFinitePoint } from './render';
 import { Scope } from './scope.svelte';
 import { ScanMessageQueue, drainChannelQueue, snapshotNewest } from './stream';
@@ -60,6 +60,8 @@ export class LiveFeed {
     readonly scope: Scope;
     #connection = $state<LiveConnectionState>('connecting');
     #lostReason = $state('');
+    #lagMs = $state(0);
+    private lag = new LagTracker();
     /** One subscription per selected channel. */
     private subscriptions = new Map<number, Subscription>();
     /** Every received, not yet decoded message per selected channel, in arrival order. */
@@ -211,6 +213,26 @@ export class LiveFeed {
         this.dirty = true;
     }
 
+    /** How far the slowest plotted channel is behind real time, in ms (see `LagTracker`). */
+    get lagMs(): number {
+        return this.#lagMs;
+    }
+
+    /**
+     * Updates {@link lagMs} from the newest sample of the slowest plotted channel. It
+     * keeps growing while nothing arrives. Rounded to 0.1 s so the header is not
+     * redrawn every frame.
+     */
+    private measureLag(): void {
+        let oldest = Infinity;
+        for (const channel of this.subscriptions.keys()) {
+            const newest = latestFinitePoint(this.views.get(channel)!.live.buffer);
+            if (newest) oldest = Math.min(oldest, newest.timestamp);
+        }
+        const lagMs = Number.isFinite(oldest) ? Math.round(this.lag.update(Date.now() - oldest) / 100) * 100 : 0;
+        if (lagMs !== this.#lagMs) this.#lagMs = lagMs;
+    }
+
     /**
      * One pass of the decode and redraw loop.
      *
@@ -241,6 +263,7 @@ export class LiveFeed {
         const settings = this.config.sensor_settings;
         const points = settings.scan_rate_hz * this.scope.windowSec * this.subscriptions.size;
         if (now - this.lastFlushAt < Math.max(MIN_SNAPSHOT_INTERVAL_MS, points / SNAPSHOT_POINTS_PER_MS)) return;
+        this.measureLag();
         const published = this.scope.publish();
         if (!this.dirty && !published) return;
         if (this.dirty) {

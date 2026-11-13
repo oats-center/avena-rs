@@ -36,3 +36,22 @@ describe('connection labels', () => {
         expect(connectionColorClass('connecting')).toBe('text-warning');
     });
 });
+
+describe('lag', () => {
+    it('measures delay above the smallest age seen, so a clock difference cancels', async () => {
+        const { LagTracker, connectionLabel, connectionColorClass } = await import('./connection');
+        const lag = new LagTracker();
+        expect(lag.update(-400)).toBe(0); // recorder clock ahead of the browser
+        expect(lag.update(-350)).toBe(50);
+        expect(lag.update(11_600)).toBe(12_000);
+        expect(lag.update(NaN)).toBe(0);
+        lag.reset();
+        expect(lag.update(11_600)).toBe(0);
+        expect(connectionLabel('connected', 900)).toBe('Live');
+        expect(connectionLabel('connected', 2_300)).toBe('Behind 2.3 s');
+        expect(connectionLabel('connected', 12_000)).toBe('Behind 12 s');
+        expect(connectionLabel('reconnecting', 12_000)).toBe('Reconnecting');
+        expect(connectionColorClass('connected', 12_000)).toBe('text-warning');
+        expect(connectionColorClass('connected', 0)).toBe('text-success');
+    });
+});
