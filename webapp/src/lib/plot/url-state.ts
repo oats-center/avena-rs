@@ -41,6 +41,12 @@ export interface PlotUrlState {
     quantity: Quantity;
 }
 
+/**
+ * Settings read back from a URL by {@link decodePlotState}: any subset, and a source
+ * is always a channel (an absent `src` is left out, never `null`).
+ */
+export type DecodedPlotState = Partial<Omit<PlotUrlState, 'source'>> & { source?: number };
+
 /** What a config allows, for {@link decodePlotState}. */
 export interface PlotUrlLimits {
     /** Channels the config enables. */
@@ -93,8 +99,8 @@ export function encodePlotState(state: PlotUrlState, params: URLSearchParams = n
  * @param limits - What the config allows.
  * @returns The valid settings.
  */
-export function decodePlotState(params: URLSearchParams, limits: PlotUrlLimits): Partial<PlotUrlState> {
-    const state: Partial<PlotUrlState> = {};
+export function decodePlotState(params: URLSearchParams, limits: PlotUrlLimits): DecodedPlotState {
+    const state: DecodedPlotState = {};
 
     const channels: number[] = [];
     for (const part of (params.get('ch') ?? '').split(',')) {

@@ -36,14 +36,14 @@ describe('geophone', () => {
 });
 
 describe('withSensorType', () => {
-    it('gives a geophone its calibration and a 1 Hz high-pass, keeping the other filters and the name', () => {
+    it('gives a geophone its calibration and only a 1 Hz high-pass, keeping the name', () => {
         const row = withSensorType(volts(0, { name: 'G1', filters: { despike: true } }), 'geophone');
         expect(row).toEqual({
             channel: 0,
             name: 'G1',
             format: 'geophone',
             calibration: { type: 'linear', a: 1000 / 28.4, b: 0, unit: 'mm/s', f0: 10, damping: 0.7 },
-            filters: { despike: true, highpass_hz: 1 }
+            filters: { highpass_hz: 1 }
         });
     });
 
@@ -53,6 +53,20 @@ describe('withSensorType', () => {
         expect(withSensorType(volts(0), 'moisture').calibration).toEqual({ type: 'linear', a: 1, b: 0, unit: '% VWC' });
         const back = withSensorType(withSensorType(volts(0), 'pressure'), 'voltage');
         expect(back.calibration).toEqual({ type: 'identity', unit: 'V' });
+    });
+
+    it('drops the geophone high-pass when switching back to voltage or custom', () => {
+        const geo = withSensorType(volts(0), 'geophone');
+        expect(withSensorType(geo, 'voltage').filters).toBeUndefined();
+        expect(withSensorType(geo, 'custom').filters).toBeUndefined();
+        expect(withSensorType(geo, 'strain').filters).toBeUndefined();
+    });
+
+    it('keeps hand-set filters when the same type is chosen again', () => {
+        const geo = { ...withSensorType(volts(0), 'geophone'), filters: { highpass_hz: 4, despike: true } };
+        expect(withSensorType(geo, 'geophone')).toBe(geo);
+        const v = volts(1, { filters: { lowpass_hz: 50 } });
+        expect(withSensorType(v, 'voltage')).toBe(v);
     });
 
     it('keeps the calibration when switching to custom', () => {

@@ -14,10 +14,10 @@
     import type { LabJackConfig } from "$lib/labjack-config";
     import type { ExportJob } from "$lib/plot/export-job.svelte";
     import {
+        exportProgress,
         exportRangeInputs,
         formatBytes,
         missingChannelsWarning,
-        recentDataReadyAt,
         shortTimeZone
     } from "$lib/plot/export-form";
     import { hasSavePicker } from "$lib/plot/export-sink";
@@ -103,16 +103,19 @@
     const view = $derived(job.state);
     /** True from the save dialog until the download ends; the form is locked. */
     const exporting = $derived(view.s === "picking" || view.s === "running" || view.s === "building");
-    /** When the end of the range leaves the archive file still being written, if it has not. */
-    const readyAt = $derived(recentDataReadyAt(new Date(end).getTime(), Date.now(), config.rotate_secs));
-    /** The one line under the form: an error, missing channels, progress, or the archive delay. */
+    /** Share of the CSV received, from the exporter's estimate; `null` when it sent none. */
+    const progress = $derived(view.s === "running" ? exportProgress(view.received, view.estimated) : null);
+    /** The one line under the form: an error, missing channels, a short archive, or progress. */
     const note = $derived.by(() => {
         if (view.s === "form" && view.error) return { text: view.error, tone: "text-error" };
         const missing = view.s === "running" ? view.warning : view.s === "done" ? missingChannelsWarning(view.missing) : "";
         if (missing) return { text: missing, tone: "text-warning" };
-        if (view.s === "running") return { text: formatBytes(view.received), tone: "text-soft" };
+        if (view.s === "done" && view.coverage) return { text: view.coverage, tone: "text-warning" };
+        if (view.s === "running") {
+            const total = view.estimated ? ` of about ${formatBytes(view.estimated)}` : "";
+            return { text: `${formatBytes(view.received)}${total}`, tone: "text-soft" };
+        }
         if (view.s === "building") return { text: "Building .zip", tone: "text-soft" };
-        if (readyAt) return { text: `Recent data appears after ${readyAt}`, tone: "text-muted" };
         return null;
     });
 
@@ -143,14 +146,15 @@
     /**
      * Starts the export. `job.start` runs synchronously up to the save dialog, which
      * needs the click. A finished export without missing channels closes the dialog;
-     * one with missing channels stays open to show them.
+     * one with missing channels, or whose archive ended before the range did, stays
+     * open to say so.
      *
      * @param event - Form `submit` event. Its default action is prevented.
      */
     async function submit(event: Event) {
         event.preventDefault();
         await job.start({ config, start, end, channels: selected, includeFiltered, contents }, readSession());
-        if (job.state.s === "done" && job.state.missing.length === 0) onclose();
+        if (job.state.s === "done" && job.state.missing.length === 0 && !job.state.coverage) onclose();
     }
 
     onMount(() => dialog.showModal());
@@ -165,8 +169,9 @@ has noise filters), and what the download holds (report, calibrated data, raw da
 calibration; all at first). Raw data alone is the exporter's `.csv`; anything else is a
 `.zip`. A range with too many samples to process leaves only raw data and calibration,
 and one line says how short it has to be. One line under the form shows an error, the channels without
-samples, the bytes received while downloading, or when data still in the open archive
-file can be exported. The form values live here; the export itself and its state live
+samples, the bytes received while downloading (with a progress bar against the
+exporter's size estimate, indeterminate when it sends none), or, after a download, when
+the archive ended before the range did. The form values live here; the export itself and its state live
 in the `ExportJob` passed in. After a download that found no samples for some channels
 the dialog stays open and names them. While downloading, only Cancel closes it.
 -->
@@ -284,6 +289,14 @@ the dialog stays open and names them. While downloading, only Cancel closes it.
                 <span id="export-content-note" class="num px-1 pb-2 text-[13px] text-muted">{tooLong}</span>
             {/if}
         </section>
+
+        {#if view.s === "running"}
+            {#if progress === null}
+                <progress id="export-progress" class="progress progress-primary w-full" aria-label="Download progress"></progress>
+            {:else}
+                <progress id="export-progress" class="progress progress-primary w-full" aria-label="Download progress" max="1" value={progress}></progress>
+            {/if}
+        {/if}
 
         <div class="flex flex-wrap items-center justify-end gap-3">
             {#if note}

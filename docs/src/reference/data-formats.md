@@ -151,8 +151,12 @@ The archiver writes one file per channel per time window:
 
 Each file holds the samples of one channel for one aligned window of
 `rotate_secs` (normally :00 to :05, :05 to :10 and so on, in UTC). A window can
-be split across two files if the archiver restarted during it, and a file can
-be shorter than a window at the start or end of recording.
+be split across several files if the archiver restarted during it or closed
+the file early for an export of recent data (see [Archive
+flush](subjects.md#archive-flush); a flushed file is at least 5 s old), and a
+file can be shorter than a window at the start or end of recording. Split
+files never overlap, are complete Parquet files like any other, and `dedupe`
+merges them back into one file per window.
 
 Archives written before the replay guard can hold the same samples more than
 once, in extra part files for the same window, because the archiver was fed

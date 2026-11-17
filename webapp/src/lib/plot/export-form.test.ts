@@ -4,7 +4,8 @@ import {
     exportRangeInputs,
     formatBytes,
     missingChannelsWarning,
-    recentDataReadyAt,
+    coverageNote,
+    exportProgress,
     shortTimeZone,
     toLocalInputValue,
     toRfc3339
@@ -23,15 +24,23 @@ describe('export form helpers', () => {
         expect(toRfc3339(local)).toBe('2026-09-28T12:00:05.000Z');
         expect(() => toRfc3339('nonsense')).toThrow();
     });
-    it('tells when data in the open archive file can be exported', () => {
-        // 300 s files; they close on multiples of 5 minutes since the epoch.
-        const at = (h: number, m: number, sec = 0) => new Date(2026, 0, 2, h, m, sec).getTime();
-        const now = at(12, 32, 10);
-        expect(recentDataReadyAt(at(12, 31), now, 300)).toBe('12:35');
-        expect(recentDataReadyAt(at(13, 0), now, 300)).toBe('12:35');
-        expect(recentDataReadyAt(at(12, 30), now, 300)).toBe('12:35');
-        expect(recentDataReadyAt(at(12, 29, 59), now, 300)).toBeNull();
-        expect(recentDataReadyAt(at(12, 32), now, 45)).toMatch(/^12:32:\d\d$/);
+    it('shows progress against the estimate, never full before the end', () => {
+        expect(exportProgress(0, 1000)).toBe(0);
+        expect(exportProgress(250, 1000)).toBe(0.25);
+        expect(exportProgress(1500, 1000)).toBe(0.99);
+        // Older exporters send no estimate: indeterminate.
+        expect(exportProgress(250, undefined)).toBeNull();
+        expect(exportProgress(250, 0)).toBeNull();
+    });
+    it('notes only an export that stopped short of its range', () => {
+        expect(coverageNote(undefined)).toBe('');
+        expect(coverageNote({ complete: true, coveredUntil: '2026-01-02T03:04:05Z' })).toBe('');
+        const until = new Date(2026, 0, 2, 12, 31, 7).toISOString();
+        expect(coverageNote({ complete: false, coveredUntil: until, archiveFlush: 'flushed' })).toBe('Archived data ends at 12:31:07.');
+        expect(coverageNote({ complete: false, coveredUntil: until, archiveFlush: 'timeout' })).toBe(
+            'Archived data ends at 12:31:07 (the archiver did not answer; try again shortly).'
+        );
+        expect(coverageNote({ complete: false, coveredUntil: null })).toBe('No archived data up to the end of the range.');
     });
     it('formats sizes', () => {
         expect(formatBytes(512)).toBe('512 B');

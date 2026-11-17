@@ -853,6 +853,29 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A window split into several parts by archiver flushes (no duplicates) is
+    /// merged back into one file per window, every row kept once.
+    #[test]
+    fn flush_split_windows_merge_into_one_file_per_window() {
+        let (root, dir) = temp_channel("flush-split");
+        let cal = calibration(r#"{"type":"linear","a":1.5,"b":0.1}"#);
+        write_part(&dir, 1, &samples(0, 1200), cal.clone());
+        write_part(&dir, 2, &samples(1200, 7), cal.clone());
+        write_part(&dir, 3, &samples(1207, 28793), cal.clone());
+        write_part(&dir, 4, &samples(30000, 500), cal.clone());
+
+        let Outcome::Rewritten(stats) = dedupe_folder(&dir, 300, false).unwrap() else {
+            panic!("expected a rewrite");
+        };
+        assert_eq!((stats.files_before, stats.files_after), (4, 2));
+        assert_eq!((stats.rows_before, stats.rows_after), (30500, 30500));
+        let files = read_folder(&dir);
+        assert_eq!(files[0].1.timestamps.len(), 30000);
+        assert_eq!(files[1].1.timestamps.len(), 500);
+        assert_eq!(dedupe_folder(&dir, 300, false).unwrap(), Outcome::Clean);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Same timestamp with a different value, NaN values, and files with different
     /// calibrations are all kept.
     #[test]

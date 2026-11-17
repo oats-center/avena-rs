@@ -22,12 +22,12 @@ import {
     tooLongMessage,
     type BundleContents
 } from '../bundle/bundle';
-import { downloadExportViaNats, type ExportRequestPayload } from '../exporter';
+import { downloadExportViaNats, type ExportRequestPayload, type ExportStreamOptions } from '../exporter';
 import type { Session } from '../config-store';
 import type { LabJackConfig } from '../labjack-config';
 import { closeQuietly, connect } from '../nats.svelte';
 import { archiveExportRequestSubject } from '../subjects';
-import { buildExportRequest, missingChannelsWarning } from './export-form';
+import { buildExportRequest, coverageNote, missingChannelsWarning } from './export-form';
 import {
     isPickerCancelled,
     pickSaveFile,
@@ -42,17 +42,20 @@ import {
  *
  * - `form`: nothing runs; `error` says why the last attempt did not finish.
  * - `picking`: the browser's save dialog is open.
- * - `running`: CSV is arriving; `received` bytes so far, and `warning` once the
- *   exporter has named channels without samples.
+ * - `running`: CSV is arriving; `received` bytes so far, `estimated` bytes in all
+ *   once the exporter has said (exporters before the estimate never do), and
+ *   `warning` once the exporter has named channels without samples.
  * - `building`: the CSV has arrived; the rest of a `.zip` is being worked out and written.
- * - `done`: the file is saved; `missing` lists the requested channels without samples.
+ * - `done`: the file is saved; `missing` lists the requested channels without samples,
+ *   and `coverage` is set when the archive did not reach the end of the range
+ *   (see `coverageNote`).
  */
 export type ExportState =
     | { s: 'form'; error?: string }
     | { s: 'picking' }
-    | { s: 'running'; received: number; warning?: string }
+    | { s: 'running'; received: number; estimated?: number; warning?: string }
     | { s: 'building' }
-    | { s: 'done'; size: number; missing: number[] };
+    | { s: 'done'; size: number; missing: number[]; coverage?: string };
 
 /** What the export form asks for. */
 export interface ExportForm {
@@ -177,11 +180,10 @@ export class ExportJob {
 
             if (zip) {
                 const built = await this.bundle(form, contents, payload, fileName, writable, connecting, abort.signal);
-                this.state = { s: 'done', size: built.size, missing: built.missing };
+                this.state = { s: 'done', size: built.size, missing: built.missing, coverage: built.coverage };
                 return;
             }
 
-            let warning: string | undefined;
             const result = await runAndSaveExport(
                 writable,
                 async (onChunk) => {
@@ -189,20 +191,14 @@ export class ExportJob {
                     abort.signal.throwIfAborted();
                     if (!service) throw new Error('Failed to connect to NATS server for the export');
                     return this.deps.download(service, archiveExportRequestSubject(config), request.payload, {
+                        ...this.progressCallbacks(),
                         signal: abort.signal,
-                        onProgress: (received) => {
-                            this.state = { s: 'running', received, warning };
-                        },
-                        onSummary: (missing) => {
-                            warning = missingChannelsWarning(missing) || undefined;
-                            if (this.state.s === 'running') this.state = { ...this.state, warning };
-                        },
                         onChunk
                     });
                 },
                 this.deps.saveBlob
             );
-            this.state = { s: 'done', size: result.size, missing: result.missingChannels };
+            this.state = { s: 'done', size: result.size, missing: result.missingChannels, coverage: coverageNote(result.coverage) || undefined };
         } catch (err) {
             // Cancelled by the user, here or in the save dialog: nothing to report.
             if (abort.signal.aborted) return;
@@ -237,7 +233,7 @@ export class ExportJob {
         writable: SaveFileWritable | null,
         connecting: Promise<Awaited<ReturnType<typeof connect>>>,
         signal: AbortSignal
-    ): Promise<{ size: number; missing: number[] }> {
+    ): Promise<{ size: number; missing: number[]; coverage?: string }> {
         const { config } = form;
         // Bytes of the archive when there is no file, folded into Blob parts every 8 MiB.
         const parts: Blob[] = [];
@@ -263,23 +259,18 @@ export class ExportJob {
         });
         try {
             let missing: number[] = [];
+            let coverage: string | undefined;
             if (needsData(contents)) {
                 const service = await connecting;
                 signal.throwIfAborted();
                 if (!service) throw new Error('Failed to connect to NATS server for the export');
-                let warning: string | undefined;
                 const result = await this.deps.download(service, archiveExportRequestSubject(config), payload, {
+                    ...this.progressCallbacks(),
                     signal,
-                    onProgress: (received) => {
-                        this.state = { s: 'running', received, warning };
-                    },
-                    onSummary: (channels) => {
-                        warning = missingChannelsWarning(channels) || undefined;
-                        if (this.state.s === 'running') this.state = { ...this.state, warning };
-                    },
                     onChunk: (data) => builder.push(data)
                 });
                 missing = result.missingChannels;
+                coverage = coverageNote(result.coverage) || undefined;
             }
             signal.throwIfAborted();
             this.state = { s: 'building' };
@@ -287,11 +278,34 @@ export class ExportJob {
             signal.throwIfAborted();
             if (writable) await writable.close();
             else this.deps.saveBlob(new Blob([...parts, ...(pending as BlobPart[])], { type: 'application/zip' }), fileName);
-            return { size: built.bytes, missing };
+            return { size: built.bytes, missing, coverage };
         } catch (err) {
             await writable?.abort(err).catch((abortErr) => console.error('Error discarding the download file:', abortErr));
             throw err;
         }
+    }
+
+    /**
+     * Callbacks that keep the `running` state up to date: bytes received, the
+     * exporter's size estimate from its `meta` frame, and the missing-channels warning.
+     */
+    private progressCallbacks(): Pick<ExportStreamOptions, 'onProgress' | 'onMeta' | 'onSummary'> {
+        let warning: string | undefined;
+        let estimated: number | undefined;
+        const running = (received: number) => {
+            this.state = { s: 'running', received, estimated, warning };
+        };
+        return {
+            onMeta: (bytes) => {
+                estimated = bytes;
+                if (this.state.s === 'running') running(this.state.received);
+            },
+            onProgress: running,
+            onSummary: (missing) => {
+                warning = missingChannelsWarning(missing) || undefined;
+                if (this.state.s === 'running') running(this.state.received);
+            }
+        };
     }
 
     /**

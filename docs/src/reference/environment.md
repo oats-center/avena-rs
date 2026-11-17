@@ -76,6 +76,7 @@ streamer, it takes its channels and subjects from the configuration document.
 | `LABJACK_NAME` | unset | Source token when `SOURCE_ID` is unset. |
 | `ASSET_NUMBER` | unset | Source token `asset<NNN>` when `SOURCE_ID` and `LABJACK_NAME` are unset; with none of the three the token is `unknown-source`. This is the same fallback the streamer and the webapp use. |
 | `SOURCE_TYPE` | `labjack` | Read but currently not used in the subject. |
+| `EXPORT_FLUSH_TIMEOUT_SECS` | `10` | How long to wait for the archiver to close its open files before an export of recent data (see [Archive flush](subjects.md#archive-flush)). `0` never asks. |
 
 In `worker` mode the exporter subscribes to
 `<NATS_SUBJECT>.<SITE_ID>.<BOX_ID>.<SOURCE_ID>.export.request`, so these values

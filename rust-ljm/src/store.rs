@@ -63,6 +63,16 @@
 //!   never stalls.
 //! * **Idle close.** A file that has received no data for [`IDLE_CLOSE_AFTER`] is closed,
 //!   for example after the streamer stops, so its messages are acked promptly.
+//! * **Flush on request.** So that exports can include data up to the moment they are
+//!   asked for, the archiver answers core NATS requests on
+//!   `<root>.<site>.<box>.<source>.archive.flush` (see [`subjects::archive_flush_subject`]
+//!   and the [`archive_flush`] module for the messages). Each requested channel waits
+//!   up to [`FLUSH_CATCH_UP`] for a sample at or after the requested time, closes its
+//!   open file exactly as a rotation does, and reports the newest sample time it has
+//!   written to a closed file (see [`flush_open_file`]). A file younger than
+//!   [`FLUSH_MIN_FILE_AGE`] is left open, so repeated requests cannot cut the archive
+//!   into tiny files. The next sample opens the next part of the same window, which
+//!   closes at the window's end as usual.
 //! * **Quarantine of unfinished files.** At startup every leftover `.parquet.inprogress`
 //!   file (no footer, from a crash) is renamed aside and kept for diagnosis (see
 //!   [`quarantine_incomplete_files`]). Its samples come back through redelivery.
@@ -95,9 +105,10 @@ use std::{
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Duration;
 
+mod archive_flush;
 mod archive_format;
 mod calibration;
 mod nats_config;
@@ -111,6 +122,7 @@ mod sample_data_generated {
 }
 use sample_data_generated::sampler;
 
+use archive_flush::{ChannelFlushReport, FlushOutcome, FlushReply, FlushRequest};
 use archive_format::{SAMPLE_SCHEMA, writer_properties_for_calibration};
 use calibration::CalibrationSpec;
 use replay_guard::ReplayGuard;
@@ -608,6 +620,10 @@ struct ParquetLogger {
     channel: u8,
     /// Part index in the file name.
     file_index: usize,
+    /// Latest timestamp (Unix nanoseconds) buffered or written so far.
+    last_timestamp_unix_ns: Option<i64>,
+    /// When the file was opened, for the minimum age of a flush (see [`FlushPolicy`]).
+    opened_at: Instant,
 }
 
 /// Maximum row groups in one file before it is rotated.
@@ -685,6 +701,8 @@ struct ChannelLogger {
     stop_tx: Option<oneshot::Sender<()>>,
     /// Sends calibration updates to the writer task.
     calibration_tx: watch::Sender<CalibrationSpec>,
+    /// Sends flush requests to the writer task.
+    flush_tx: mpsc::Sender<FlushCommand>,
     /// Calibration last sent to the writer task.
     calibration: CalibrationSpec,
     /// JetStream subject the consumer filters on.
@@ -776,6 +794,8 @@ impl ParquetLogger {
             asset,
             channel,
             file_index,
+            last_timestamp_unix_ns: None,
+            opened_at: Instant::now(),
         }
     }
 
@@ -830,6 +850,8 @@ impl ParquetLogger {
         self.timestamps.extend(
             (0..count as i64).map(|k| first_timestamp_unix_ns.wrapping_add(k.wrapping_mul(step))),
         );
+        let last = first_timestamp_unix_ns.wrapping_add((count as i64 - 1).wrapping_mul(step));
+        self.last_timestamp_unix_ns = self.last_timestamp_unix_ns.max(Some(last));
         self.values.extend(values.take(count));
         if self.timestamps.len() >= self.max_rows {
             self.flush()?;
@@ -1223,9 +1245,28 @@ struct CloseOutcome {
     closed: usize,
     /// Files whose close failed.
     failed: usize,
+    /// Latest sample time (Unix nanoseconds) in the files closed successfully.
+    newest_closed_ns: Option<i64>,
 }
 
 impl CloseOutcome {
+    /// Closes a file with [`ParquetLogger::close`] and counts the result with
+    /// [`Self::record`], keeping its latest sample time when the close succeeds.
+    ///
+    /// # Arguments
+    ///
+    /// * `logger` - File to close.
+    /// * `channel` - Channel of the file, for the log message.
+    /// * `file_index` - Part index of the file, for the log message.
+    fn close(&mut self, logger: ParquetLogger, channel: u8, file_index: usize) {
+        let newest = logger.last_timestamp_unix_ns;
+        let closed_before = self.closed;
+        self.record(logger.close(), channel, file_index);
+        if self.closed > closed_before {
+            self.newest_closed_ns = self.newest_closed_ns.max(newest);
+        }
+    }
+
     /// Counts and logs the result of one [`ParquetLogger::close`] call.
     ///
     /// # Arguments
@@ -1353,7 +1394,7 @@ fn process_scan_payload(
                 {
                     let sample_date = timestamp_ns_to_utc_date(timestamp_unix_ns);
                     if let Some(l) = logger.take() {
-                        outcome.record(l.close(), channel, *file_index);
+                        outcome.close(l, channel, *file_index);
                         if outcome.failed > 0 {
                             // This message stays unacked and is redelivered whole,
                             // so writing the rest of it now would store those
@@ -1445,10 +1486,10 @@ async fn close_and_settle(
     pending: &mut Vec<jetstream::Message>,
     channel: u8,
     file_index: usize,
-) {
+) -> CloseOutcome {
     let mut outcome = CloseOutcome::default();
     if let Some(l) = logger.take() {
-        outcome.record(l.close(), channel, file_index);
+        outcome.close(l, channel, file_index);
     }
     if outcome.failed > 0 {
         eprintln!(
@@ -1458,6 +1499,239 @@ async fn close_and_settle(
         pending.clear();
     } else {
         ack_messages(pending, channel).await;
+    }
+    outcome
+}
+
+/// How a channel writer answers flush requests (see [`spawn_channel_logger`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlushPolicy {
+    /// An open file younger than this is left open by a flush, so repeated requests
+    /// cannot cut the archive into tiny files. The reply then reports the coverage
+    /// of the files closed before it.
+    min_file_age: Duration,
+    /// Longest wait for samples up to the requested time, still on their way
+    /// through JetStream, before the file is closed anyway.
+    catch_up: Duration,
+}
+
+impl Default for FlushPolicy {
+    /// [`FLUSH_MIN_FILE_AGE`] and [`FLUSH_CATCH_UP`].
+    fn default() -> Self {
+        Self {
+            min_file_age: FLUSH_MIN_FILE_AGE,
+            catch_up: FLUSH_CATCH_UP,
+        }
+    }
+}
+
+/// Minimum age of an open file before a flush closes it (5 s).
+const FLUSH_MIN_FILE_AGE: Duration = Duration::from_secs(5);
+/// Longest wait for samples up to a flush's time to arrive (5 s).
+const FLUSH_CATCH_UP: Duration = Duration::from_secs(5);
+/// Longest wait for every channel writer to answer one flush request (8 s). The
+/// exporter waits 10 s for the reply.
+const FLUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// One flush request handed to a channel's writer task.
+struct FlushCommand {
+    /// Time (Unix nanoseconds) the export needs data up to.
+    until_ns: i64,
+    /// Where the writer sends its report.
+    reply: oneshot::Sender<ChannelFlushReport>,
+}
+
+/// A flush request waiting in a writer task for its samples to arrive.
+struct FlushWaiter {
+    /// Time (Unix nanoseconds) the export needs data up to.
+    until_ns: i64,
+    /// When the writer stops waiting and flushes anyway.
+    deadline: tokio::time::Instant,
+    /// Where the writer sends its report.
+    reply: oneshot::Sender<ChannelFlushReport>,
+}
+
+/// Closes a channel's open file for a flush request, exactly as a rotation does.
+///
+/// The file is closed with [`close_and_settle`]: footer written, fsynced, renamed to
+/// `.parquet` and its messages acked. The next sample opens a new file with the next
+/// part index in the same rotation window, and that file closes at the window's end
+/// as usual, so the rotation schedule is unchanged. A file younger than
+/// `min_file_age` is left open.
+///
+/// # Arguments
+///
+/// * `logger` - Open file of the channel, if any; `None` on return when closed.
+/// * `pending` - Messages whose samples are in the open file.
+/// * `channel` - Channel number, for log messages.
+/// * `file_index` - Part index of the open file.
+/// * `min_file_age` - Minimum age of a file to close.
+/// * `closed_through` - Latest sample time in the channel's closed files; raised
+///   when the file is closed.
+///
+/// # Returns
+///
+/// What happened to the open file.
+async fn flush_open_file(
+    logger: &mut Option<ParquetLogger>,
+    pending: &mut Vec<jetstream::Message>,
+    channel: u8,
+    file_index: usize,
+    min_file_age: Duration,
+    closed_through: &mut Option<i64>,
+) -> FlushOutcome {
+    match logger.as_ref() {
+        None => FlushOutcome::NoOpenFile,
+        Some(open) if open.opened_at.elapsed() < min_file_age => FlushOutcome::YoungFile,
+        Some(_) => {
+            let outcome = close_and_settle(logger, pending, channel, file_index).await;
+            *closed_through = (*closed_through).max(outcome.newest_closed_ns);
+            if outcome.failed > 0 {
+                FlushOutcome::CloseFailed
+            } else {
+                FlushOutcome::Closed
+            }
+        }
+    }
+}
+
+/// Asks the given channel writers to flush and collects their reports.
+///
+/// Every writer is asked at once. A channel without a writer is reported as
+/// [`FlushOutcome::NoWriter`], and one that does not answer within `timeout` as
+/// [`FlushOutcome::Timeout`], both without coverage.
+///
+/// # Arguments
+///
+/// * `asset` - Asset of the archiver, for the reply.
+/// * `writers` - Requested channels, each with its writer's flush sender if it runs.
+/// * `until_ns` - Time (Unix nanoseconds) the export needs data up to.
+/// * `timeout` - Longest wait for all writers.
+async fn gather_flush(
+    asset: u32,
+    writers: Vec<(u8, Option<mpsc::Sender<FlushCommand>>)>,
+    until_ns: i64,
+    timeout: Duration,
+) -> FlushReply {
+    let reports = writers.into_iter().map(|(channel, sender)| async move {
+        let lost = |outcome| ChannelFlushReport {
+            channel,
+            covered_until_ns: None,
+            outcome,
+        };
+        let Some(sender) = sender else {
+            return lost(FlushOutcome::NoWriter);
+        };
+        let (reply, answer) = oneshot::channel();
+        let asked = async {
+            sender
+                .send(FlushCommand { until_ns, reply })
+                .await
+                .map_err(|_| ())?;
+            answer.await.map_err(|_| ())
+        };
+        match tokio::time::timeout(timeout, asked).await {
+            Ok(Ok(report)) => report,
+            Ok(Err(())) => lost(FlushOutcome::NoWriter),
+            Err(_) => lost(FlushOutcome::Timeout),
+        }
+    });
+    FlushReply::from_channels(asset, futures_util::future::join_all(reports).await)
+}
+
+/// Answers one flush request from the exporter.
+///
+/// The request is refused when it is not valid JSON or names another asset.
+/// Otherwise the requested channels (all configured ones when it names none) are
+/// flushed with [`gather_flush`], with the requested time capped at now, and the
+/// reply is sent once every writer has answered or [`FLUSH_REPLY_TIMEOUT`] has passed.
+/// Runs in its own task, so the main loop keeps serving config changes meanwhile.
+///
+/// # Arguments
+///
+/// * `payload` - JSON [`FlushRequest`].
+/// * `cfg` - Current archiver configuration.
+/// * `active` - Running channel writers.
+///
+/// # Returns
+///
+/// A future that yields the reply to send.
+fn start_flush(
+    payload: &[u8],
+    cfg: &SampleConfig,
+    active: &HashMap<u8, ChannelLogger>,
+) -> impl std::future::Future<Output = FlushReply> + Send + 'static {
+    let asset = cfg.asset_number;
+    let request = serde_json::from_slice::<FlushRequest>(payload);
+    let refused = match &request {
+        Err(err) => Some(format!("invalid flush request: {err}")),
+        Ok(req) if req.asset.is_some_and(|a| a != asset) => Some(format!(
+            "this archiver writes asset {asset}, not {}",
+            req.asset.unwrap_or_default()
+        )),
+        Ok(_) => None,
+    };
+    let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+    let (writers, until_ns) = match request {
+        Ok(req) if refused.is_none() => {
+            let channels = if req.channels.is_empty() {
+                cfg.channels.clone()
+            } else {
+                req.channels
+            };
+            let writers = channels
+                .into_iter()
+                .map(|channel| {
+                    let sender = active
+                        .get(&channel)
+                        .filter(|logger| !logger.handle.is_finished())
+                        .map(|logger| logger.flush_tx.clone());
+                    (channel, sender)
+                })
+                .collect();
+            (writers, req.until_ns.unwrap_or(now_ns).min(now_ns))
+        }
+        _ => (Vec::new(), now_ns),
+    };
+    async move {
+        match refused {
+            Some(error) => FlushReply::refused(asset, error),
+            None => gather_flush(asset, writers, until_ns, FLUSH_REPLY_TIMEOUT).await,
+        }
+    }
+}
+
+/// Builds the flush request subject for a configuration (see
+/// [`subjects::archive_flush_subject`]).
+fn flush_subject(cfg: &SampleConfig) -> String {
+    subjects::archive_flush_subject(
+        &cfg.nats_subject,
+        Some(cfg.asset_number),
+        cfg.site_id.as_deref(),
+        cfg.box_id.as_deref(),
+        Some(&cfg.labjack_name),
+        cfg.source_type.as_deref(),
+        cfg.source_id.as_deref(),
+    )
+}
+
+/// Subscribes to a flush subject, logging instead of failing.
+///
+/// Without the subscription the archiver still archives; exports then only see
+/// closed files.
+async fn subscribe_flush(
+    client: &async_nats::Client,
+    subject: &str,
+) -> Option<async_nats::Subscriber> {
+    match client.subscribe(subject.to_string()).await {
+        Ok(sub) => {
+            println!("[logger] Listening for flush requests on {subject}");
+            Some(sub)
+        }
+        Err(err) => {
+            eprintln!("[logger] Cannot subscribe to flush requests on {subject}: {err}");
+            None
+        }
     }
 }
 
@@ -1748,7 +2022,13 @@ fn archiver_consumer_config(consumer_name: &str, subject: &str, rotate_secs: u64
 ///   [`IDLE_CHECK_INTERVAL`]),
 /// * a different calibration arrives, so the next file carries the new metadata,
 /// * the task ends because of a stop request, a consumer error, the end of the
-///   message stream, or the calibration sender being dropped.
+///   message stream, or the calibration sender being dropped,
+/// * a flush request arrives (see [`FlushCommand`] and [`flush_open_file`]). The
+///   writer first waits, up to `flush_policy.catch_up`, until it has written a sample
+///   at or after the requested time, so samples still in flight on JetStream are
+///   included. It does not wait when no data has arrived for [`IDLE_CLOSE_AFTER`]. A
+///   file younger than `flush_policy.min_file_age` is left open. The report carries
+///   the latest sample time in the files this task has closed.
 ///
 /// If attaching the message stream fails, the task logs the error and ends at once. A
 /// panic inside the task (for example an output directory that cannot be created) also
@@ -1768,6 +2048,7 @@ fn archiver_consumer_config(consumer_name: &str, subject: &str, rotate_secs: u64
 /// * `parquet_root` - Root output directory.
 /// * `state_dir` - Directory for replay-guard checkpoints (see [`ReplayState`]);
 ///   `None` turns the guard off.
+/// * `flush_policy` - How flush requests are answered.
 ///
 /// # Errors
 ///
@@ -1784,6 +2065,7 @@ async fn spawn_channel_logger(
     calibration: CalibrationSpec,
     parquet_root: PathBuf,
     state_dir: Option<PathBuf>,
+    flush_policy: FlushPolicy,
 ) -> Result<ChannelLogger, DynError> {
     let stream = js.get_stream(stream_name.as_str()).await?;
     let mut durable_name = consumer_name.clone();
@@ -1841,6 +2123,7 @@ async fn spawn_channel_logger(
     let logger_consumer_name = durable_name.clone();
     let (calibration_tx, mut calibration_rx) = watch::channel(calibration.clone());
     let (stop_tx, mut stop_rx) = oneshot::channel();
+    let (flush_tx, mut flush_rx) = mpsc::channel::<FlushCommand>(16);
     let calibration_for_task = calibration.clone();
     let handle = tokio::spawn(async move {
         let mut consumer = consumer;
@@ -1872,8 +2155,49 @@ async fn spawn_channel_logger(
         // Messages whose samples are in the open file, with their payloads dropped.
         let mut pending: Vec<jetstream::Message> = Vec::new();
         let mut last_data = Instant::now();
+        // Latest sample time in the files this task has closed.
+        let mut closed_through: Option<i64> = None;
+        let mut flush_waiters: Vec<FlushWaiter> = Vec::new();
 
         loop {
+            if !flush_waiters.is_empty() {
+                let written =
+                    closed_through.max(logger.as_ref().and_then(|l| l.last_timestamp_unix_ns));
+                let now = tokio::time::Instant::now();
+                let ready = last_data.elapsed() >= IDLE_CLOSE_AFTER
+                    || flush_waiters
+                        .iter()
+                        .any(|w| written >= Some(w.until_ns) || now >= w.deadline);
+                if ready {
+                    let outcome = flush_open_file(
+                        &mut logger,
+                        &mut pending,
+                        channel,
+                        file_index,
+                        flush_policy.min_file_age,
+                        &mut closed_through,
+                    )
+                    .await;
+                    println!(
+                        "[logger] Flush on channel {channel:02}: {outcome:?}, data on disk up to {}",
+                        closed_through
+                            .map_or("nothing yet".to_string(), archive_flush::ns_to_rfc3339)
+                    );
+                    for waiter in flush_waiters.drain(..) {
+                        let _ = waiter.reply.send(ChannelFlushReport {
+                            channel,
+                            covered_until_ns: closed_through,
+                            outcome,
+                        });
+                    }
+                }
+            }
+            let next_deadline = flush_waiters
+                .iter()
+                .map(|w| w.deadline)
+                .min()
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+
             tokio::select! {
                 maybe = messages.next() => {
                     match maybe {
@@ -1899,6 +2223,7 @@ async fn spawn_channel_logger(
                                 &mut file_index,
                                 &mut last_sequence,
                             );
+                            closed_through = closed_through.max(outcome.newest_closed_ns);
                             if outcome.failed > 0 {
                                 // Let JetStream redeliver everything that was in
                                 // the failed file, including this message.
@@ -1924,7 +2249,8 @@ async fn spawn_channel_logger(
                                 pending.push(msg);
                             }
                             if pending.len() >= MAX_PENDING_ACKS_PER_FILE {
-                                close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+                                let outcome = close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+                                closed_through = closed_through.max(outcome.newest_closed_ns);
                             }
                         }
                         Some(Err(err)) => {
@@ -1950,9 +2276,18 @@ async fn spawn_channel_logger(
                             "[logger] No data on channel {channel:02} for {}s; closing the open file.",
                             IDLE_CLOSE_AFTER.as_secs()
                         );
-                        close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+                        let outcome = close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+                        closed_through = closed_through.max(outcome.newest_closed_ns);
                     }
                 }
+                Some(command) = flush_rx.recv() => {
+                    flush_waiters.push(FlushWaiter {
+                        until_ns: command.until_ns,
+                        deadline: tokio::time::Instant::now() + flush_policy.catch_up,
+                        reply: command.reply,
+                    });
+                }
+                _ = tokio::time::sleep_until(next_deadline), if !flush_waiters.is_empty() => {}
                 changed = calibration_rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -1961,7 +2296,8 @@ async fn spawn_channel_logger(
                     if updated != active_calibration {
                         // The next sample opens a new file carrying the new
                         // calibration metadata.
-                        close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+                        let outcome = close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+                        closed_through = closed_through.max(outcome.newest_closed_ns);
                         println!(
                             "[logger] Calibration updated for channel {channel:02}; rotating file."
                         );
@@ -1975,7 +2311,19 @@ async fn spawn_channel_logger(
             }
         }
 
-        close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+        let outcome = close_and_settle(&mut logger, &mut pending, channel, file_index).await;
+        closed_through = closed_through.max(outcome.newest_closed_ns);
+        for waiter in flush_waiters.drain(..) {
+            let _ = waiter.reply.send(ChannelFlushReport {
+                channel,
+                covered_until_ns: closed_through,
+                outcome: if outcome.failed > 0 {
+                    FlushOutcome::CloseFailed
+                } else {
+                    FlushOutcome::Closed
+                },
+            });
+        }
         replay.end_skip_run(channel);
         replay.checkpoint(&mut consumer, channel, true).await;
     });
@@ -1984,6 +2332,7 @@ async fn spawn_channel_logger(
         handle,
         stop_tx: Some(stop_tx),
         calibration_tx,
+        flush_tx,
         calibration,
         subject,
         stream_name,
@@ -2125,6 +2474,7 @@ async fn main() -> Result<(), DynError> {
         .map_err(|e| format!("NATS connect failed: {}", e))?;
 
     println!("Connected to sample NATS via creds!");
+    let client = nc.clone();
     let js = nats_config::jetstream_context(nc);
 
     // Load the config from local KV, mirroring it from central NATS first if configured.
@@ -2177,10 +2527,14 @@ async fn main() -> Result<(), DynError> {
             calibration,
             parquet_root.clone(),
             state_dir.clone(),
+            FlushPolicy::default(),
         )
         .await?;
         active.insert(*ch, h);
     }
+
+    let mut flush_subject_name = flush_subject(&cfg);
+    let mut flush_sub = subscribe_flush(&client, &flush_subject_name).await;
 
     println!("[logger] Watching KV for config changes...");
     let shutdown = tokio::signal::ctrl_c();
@@ -2195,6 +2549,36 @@ async fn main() -> Result<(), DynError> {
                 signal?;
                 println!("[logger] Shutdown signal received.");
                 break;
+            }
+            request = async {
+                match flush_sub.as_mut() {
+                    Some(sub) => sub.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(request) = request else {
+                    eprintln!("[logger] Flush subscription ended; resubscribing.");
+                    flush_sub = subscribe_flush(&client, &flush_subject_name).await;
+                    continue;
+                };
+                let Some(reply_to) = request.reply.clone() else {
+                    eprintln!("[logger] Ignoring flush request without a reply subject");
+                    continue;
+                };
+                let reply = start_flush(&request.payload, &cfg, &active);
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let reply = reply.await;
+                    match serde_json::to_vec(&reply) {
+                        Ok(body) => {
+                            if let Err(err) = client.publish(reply_to, body.into()).await {
+                                eprintln!("[logger] Failed to send flush reply: {err}");
+                            }
+                        }
+                        Err(err) => eprintln!("[logger] Failed to encode flush reply: {err}"),
+                    }
+                });
+                continue;
             }
             event = watch.next() => {
                 match event {
@@ -2261,6 +2645,7 @@ async fn main() -> Result<(), DynError> {
                         calibration,
                         parquet_root.clone(),
                         state_dir.clone(),
+                        FlushPolicy::default(),
                     )
                     .await
                     {
@@ -2359,6 +2744,7 @@ async fn main() -> Result<(), DynError> {
                 calibration,
                 parquet_root.clone(),
                 state_dir.clone(),
+                FlushPolicy::default(),
             )
             .await
             {
@@ -2371,6 +2757,14 @@ async fn main() -> Result<(), DynError> {
             }
         }
         cfg = new_cfg;
+        let subject = flush_subject(&cfg);
+        if subject != flush_subject_name {
+            if let Some(mut old) = flush_sub.take() {
+                let _ = old.unsubscribe().await;
+            }
+            flush_subject_name = subject;
+            flush_sub = subscribe_flush(&client, &flush_subject_name).await;
+        }
     }
 
     println!("[logger] Closing {} channel writer(s)...", active.len());
@@ -2443,7 +2837,8 @@ mod tests {
             outcome,
             CloseOutcome {
                 closed: 0,
-                failed: 1
+                failed: 1,
+                newest_closed_ns: None
             }
         );
         assert!(inprogress_path.exists());
@@ -2484,7 +2879,8 @@ mod tests {
             outcome,
             CloseOutcome {
                 closed: 0,
-                failed: 1
+                failed: 1,
+                newest_closed_ns: None
             }
         );
         assert!(logger.is_none());
@@ -2833,6 +3229,7 @@ mod tests {
             CalibrationSpec::default(),
             root.clone(),
             None,
+            FlushPolicy::default(),
         )
         .await
         .expect("spawn channel logger");
@@ -3032,6 +3429,7 @@ mod tests {
                 CalibrationSpec::default(),
                 root.clone(),
                 state,
+                FlushPolicy::default(),
             )
         };
 
@@ -3139,6 +3537,7 @@ mod tests {
             CalibrationSpec::default(),
             root.clone(),
             None,
+            FlushPolicy::default(),
         )
         .await
         .expect("spawn");
@@ -3215,6 +3614,290 @@ mod tests {
         assert!(quarantined.iter().all(|path| path.exists()));
         assert!(!channel_dir.join("part-0001.parquet.inprogress").exists());
         assert!(channel_dir.join("part-0002.parquet").exists());
+        fs::remove_dir_all(root).expect("temporary directory should be removable");
+    }
+
+    /// Rows of every closed file under `root`, keyed by file name, in name order.
+    fn rows_by_file(root: &Path) -> Vec<(String, TestRows)> {
+        let mut paths = archived_files(root);
+        paths.sort();
+        let rows = archived_rows(root);
+        paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .zip(rows)
+            .collect()
+    }
+
+    /// A flush closes the open file exactly like a rotation: complete, readable,
+    /// named `part-NNNN.parquet`, coverage at its last sample. A young file is left
+    /// open. Later samples of the same window go to the next part, and the window
+    /// still ends where it always does.
+    #[tokio::test]
+    async fn flush_closes_the_open_file_like_a_rotation() {
+        let root = temporary_parquet_root("flush-unit");
+        let window_ns = 1_790_000_100_i64 / 300 * 300 * 1_000_000_000;
+        let interval = 10_000_000_u64;
+        let mut logger = None;
+        let mut file_index = 0;
+        let mut last_sequence = None;
+        let mut pending = Vec::new();
+        let mut closed_through = None;
+        let mut write = |logger: &mut Option<ParquetLogger>,
+                         file_index: &mut usize,
+                         offset_s: i64,
+                         seq: u64| {
+            process_scan_payload(
+                &scan_payload(
+                    (window_ns + offset_s * 1_000_000_000) as u64,
+                    interval,
+                    seq,
+                    &[2.5; 100],
+                ),
+                8,
+                1001,
+                &root,
+                &CalibrationSpec::default(),
+                300,
+                logger,
+                file_index,
+                &mut last_sequence,
+            )
+        };
+
+        assert_eq!(
+            flush_open_file(
+                &mut logger,
+                &mut pending,
+                8,
+                file_index,
+                Duration::ZERO,
+                &mut closed_through
+            )
+            .await,
+            FlushOutcome::NoOpenFile
+        );
+        write(&mut logger, &mut file_index, 10, 0);
+        write(&mut logger, &mut file_index, 11, 1);
+        let last = window_ns + 11_000_000_000 + 99 * interval as i64;
+        assert_eq!(
+            flush_open_file(
+                &mut logger,
+                &mut pending,
+                8,
+                file_index,
+                Duration::from_secs(3600),
+                &mut closed_through
+            )
+            .await,
+            FlushOutcome::YoungFile
+        );
+        assert!(logger.is_some() && closed_through.is_none());
+        assert!(archived_files(&root).is_empty());
+
+        assert_eq!(
+            flush_open_file(
+                &mut logger,
+                &mut pending,
+                8,
+                file_index,
+                Duration::ZERO,
+                &mut closed_through
+            )
+            .await,
+            FlushOutcome::Closed
+        );
+        assert!(logger.is_none());
+        assert_eq!(closed_through, Some(last));
+        let files = rows_by_file(&root);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "part-0001.parquet");
+        assert_eq!(files[0].1.len(), 200);
+        assert_eq!(files[0].1.last().unwrap().0, last);
+
+        // Same window: a new part. Next window: the normal rotation closes it.
+        write(&mut logger, &mut file_index, 12, 2);
+        let outcome = write(&mut logger, &mut file_index, 300, 3);
+        assert_eq!(outcome.closed, 1);
+        assert_eq!(
+            outcome.newest_closed_ns,
+            Some(window_ns + 12_000_000_000 + 99 * interval as i64)
+        );
+        logger.take().unwrap().close().unwrap();
+        let files = rows_by_file(&root);
+        let names: Vec<_> = files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "part-0001.parquet",
+                "part-0002.parquet",
+                "part-0003.parquet"
+            ]
+        );
+        assert_eq!(files[1].1.len(), 100);
+        assert_eq!(
+            rotation_window(files[1].1[0].0, 300),
+            rotation_window(window_ns, 300)
+        );
+        assert_eq!(
+            rotation_window(files[2].1[0].0, 300),
+            rotation_window(window_ns, 300) + 1
+        );
+        assert!(
+            !root
+                .join("asset1001")
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|d| {
+                    d.path().read_dir().unwrap().flatten().any(|c| {
+                        c.path()
+                            .read_dir()
+                            .unwrap()
+                            .flatten()
+                            .any(|f| f.file_name().to_string_lossy().ends_with(".inprogress"))
+                    })
+                })
+        );
+        fs::remove_dir_all(root).expect("temporary directory should be removable");
+    }
+
+    /// Bad requests are refused without touching any writer, and a channel without
+    /// a writer is reported as such.
+    #[tokio::test]
+    async fn flush_requests_are_validated() {
+        let nested: NestedConfig = serde_json::from_value(serde_json::json!({
+            "labjack_name": "lj", "asset_number": 1001, "max_channels": 14,
+            "nats_subject": "avenars", "nats_stream": "s", "rotate_secs": 300,
+            "sensor_settings": {"scans_per_read": 1, "scan_rate_hz": 1.0, "channels_enabled": [3, 4],
+                "gains": 1, "data_formats": [], "measurement_units": [], "labjack_on_off": true}
+        }))
+        .unwrap();
+        let cfg = sample_config_from_nested(nested);
+        let active = HashMap::new();
+        let wrong = start_flush(br#"{"asset":7}"#, &cfg, &active).await;
+        assert!(wrong.error.unwrap().contains("asset 1001"));
+        assert!(start_flush(b"nope", &cfg, &active).await.error.is_some());
+        let reply = start_flush(br#"{"asset":1001}"#, &cfg, &active).await;
+        assert_eq!(reply.error, None);
+        assert_eq!(
+            reply.channels.len(),
+            2,
+            "no channels named: all configured ones"
+        );
+        assert!(
+            reply
+                .channels
+                .iter()
+                .all(|c| c.outcome == FlushOutcome::NoWriter)
+        );
+        assert_eq!(reply.covered_until_ns, None);
+        assert_eq!(
+            flush_subject(&cfg),
+            "avenars.unknown-site.unknown-box.lj.archive.flush"
+        );
+    }
+
+    /// Against a real JetStream: a flush closes the file, acks its messages and
+    /// reports the newest sample written; it waits for samples up to the requested
+    /// time that are still on their way; and with nothing open it reports the same
+    /// coverage after the catch-up wait. No sample is lost or written twice.
+    #[tokio::test]
+    async fn flush_request_closes_files_and_reports_coverage_on_real_nats() {
+        let Some(server) = TestNats::start("flush") else {
+            return;
+        };
+        let js = server.jetstream().await;
+        let stream_name = "flush";
+        let subject = "avenars.s.b.src.live.ch08";
+        js.create_stream(jetstream::stream::Config {
+            name: stream_name.into(),
+            subjects: vec!["avenars.s.b.src.live.*".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("create stream");
+        let root = temporary_parquet_root("flush-nats");
+        let consumer = "archiver-test-flush-8";
+        let policy = FlushPolicy {
+            min_file_age: Duration::ZERO,
+            catch_up: Duration::from_secs(2),
+        };
+        let logger = spawn_channel_logger(
+            js.clone(),
+            stream_name.into(),
+            consumer.into(),
+            subject.into(),
+            1001,
+            8,
+            300,
+            CalibrationSpec::default(),
+            root.clone(),
+            None,
+            policy,
+        )
+        .await
+        .expect("spawn");
+        let window_ns = (1_790_000_100_i64 / 300 * 300) * 1_000_000_000;
+        let sample = |offset_s: i64, k: i64| window_ns + offset_s * 1_000_000_000 + k * 10_000_000;
+        let flush = |until_ns: i64| {
+            gather_flush(
+                1001,
+                vec![(8, Some(logger.flush_tx.clone())), (9, None)],
+                until_ns,
+                Duration::from_secs(5),
+            )
+        };
+
+        for k in 0..3 {
+            publish_scan(&js, subject, 10 + k, k).await;
+        }
+        wait_for_consumer(&js, stream_name, consumer, |i| i.num_ack_pending == 3).await;
+        let reply = flush(sample(12, 99)).await;
+        assert_eq!(reply.channel_coverage(8), Some(sample(12, 99)));
+        assert_eq!(reply.channels[0].outcome, FlushOutcome::Closed);
+        assert_eq!(reply.channels[1].outcome, FlushOutcome::NoWriter);
+        assert_eq!(reply.covered_until_ns, Some(sample(12, 99)));
+        assert_eq!(archived_files(&root).len(), 1);
+        let info = wait_for_consumer(&js, stream_name, consumer, |i| i.num_ack_pending == 0).await;
+        assert_eq!(
+            info.num_ack_pending, 0,
+            "messages in the closed file are acked"
+        );
+
+        // The scan holding the requested time arrives after the request.
+        let waiting = tokio::spawn(flush(sample(13, 50)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        publish_scan(&js, subject, 13, 3).await;
+        let reply = waiting.await.unwrap();
+        assert_eq!(reply.channel_coverage(8), Some(sample(13, 99)));
+        assert_eq!(archived_files(&root).len(), 2);
+
+        // Nothing newer exists: the writer gives up after the catch-up wait.
+        let started = Instant::now();
+        let reply = flush(sample(20, 0)).await;
+        assert!(started.elapsed() >= Duration::from_millis(1900));
+        assert_eq!(reply.channels[0].outcome, FlushOutcome::NoOpenFile);
+        assert_eq!(reply.channel_coverage(8), Some(sample(13, 99)));
+
+        publish_scan(&js, subject, 14, 4).await;
+        wait_for_consumer(&js, stream_name, consumer, |i| i.num_ack_pending == 1).await;
+        logger.stop().await;
+        let files = rows_by_file(&root);
+        let names: Vec<_> = files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "part-0001.parquet",
+                "part-0002.parquet",
+                "part-0003.parquet"
+            ]
+        );
+        let all: Vec<i64> = files.iter().flat_map(|f| f.1.iter().map(|r| r.0)).collect();
+        let expected: Vec<i64> = (10..15)
+            .flat_map(|s| (0..100).map(move |k| sample(s, k)))
+            .collect();
+        assert_eq!(all, expected);
         fs::remove_dir_all(root).expect("temporary directory should be removable");
     }
 }

@@ -54,9 +54,25 @@
 //!   `SOURCE_ID` nor `LABJACK_NAME` is set.
 //! * `SOURCE_TYPE` - Worker mode. Read and passed to the subject builder, which
 //!   currently ignores it. Default: `labjack`.
+//! * `EXPORT_FLUSH_TIMEOUT_SECS` - Worker mode. How long to wait for the archiver's
+//!   reply to a flush request (see below), in seconds. `0` never asks. Default: `10`.
 //!
 //! # Design
 //!
+//! * **Recent data.** The archiver keeps the newest samples of each channel in an open
+//!   file until its five-minute window ends, and only closed files are read. Before
+//!   reading, the exporter finds the newest sample on disk of each requested channel
+//!   ([`ensure_coverage`]). When that is before the end of the range (or before now,
+//!   for an end in the future), worker mode sends a flush request to
+//!   `<root>.<site>.<box>.<source>.archive.flush` and waits up to
+//!   `EXPORT_FLUSH_TIMEOUT_SECS` for the archiver to close its open files and reply
+//!   (see the `archive_flush` module). On no responder, timeout or refusal it carries
+//!   on with what is on disk. Either way the `meta` frame says how far the data
+//!   reaches (`coverageComplete`, `coveredUntil`) and what the flush did
+//!   (`archiveFlush`). Direct mode never asks.
+//! * **Size estimate.** The `meta` frame carries `estimatedRows` and `estimatedBytes`,
+//!   from the row counts in the footers of the files in range, scaled for files only
+//!   partly inside it ([`estimate_rows`]), so a client can show real progress.
 //! * Worker mode exists so the webapp needs only its existing WebSocket connection
 //!   to central NATS. The browser publishes a request with a reply inbox, the NATS
 //!   leaf routes it to the worker on the box that holds the Parquet files, and the
@@ -123,6 +139,7 @@ use parquet::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::Write as _;
+mod archive_flush;
 mod calibration;
 mod filters;
 mod nats_config;
@@ -130,6 +147,7 @@ mod subjects;
 #[cfg(test)]
 mod test_nats;
 
+use archive_flush::{FlushReply, FlushRequest};
 use calibration::{CalibrationFormula, CalibrationSpec};
 use filters::{ChannelFilterSettings, ExportFilter};
 
@@ -199,9 +217,12 @@ const DEFAULT_EXPORTER_ADDR: &str = "0.0.0.0:9001";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-/// Direct-mode metadata frame sent before CSV chunks.
+/// Metadata frame sent before CSV chunks, in both modes.
 ///
-/// Serializes as `{"type":"meta","fileName":...,"contentType":...}`.
+/// Serializes as `{"type":"meta","fileName":...,"contentType":...,
+/// "estimatedRows":N,"estimatedBytes":N,"coverageComplete":bool,
+/// "coveredUntil":"<RFC 3339>"|null,"archiveFlush":"<status>"}`. Exporters before
+/// these fields sent only the first three; clients treat the rest as optional.
 struct MetaFrame<'a> {
     /// Always [`EXPORT_FRAME_META`]; serialized as `type`.
     #[serde(rename = "type")]
@@ -210,6 +231,38 @@ struct MetaFrame<'a> {
     file_name: &'a str,
     /// MIME type of the payload (`text/csv`); serialized as `contentType`.
     content_type: &'a str,
+    /// Rows the export is expected to hold (see [`estimate_rows`]).
+    estimated_rows: u64,
+    /// CSV bytes the export is expected to hold, header included: an estimate for a
+    /// progress bar, not a promise. The real size can differ either way.
+    estimated_bytes: u64,
+    /// Whether every channel with data has it on disk up to the end of the range
+    /// (or up to the request time, for an end in the future).
+    coverage_complete: bool,
+    /// Latest time up to which every channel with data has it on disk, RFC 3339,
+    /// or `null` when no channel has any.
+    covered_until: Option<String>,
+    /// What came of asking the archiver to flush (see [`FlushStatus`]).
+    archive_flush: FlushStatus,
+}
+
+impl<'a> MetaFrame<'a> {
+    /// Builds the frame for an export.
+    fn new(file_name: &'a str, plan: &ExportPlan) -> Self {
+        Self {
+            frame_type: EXPORT_FRAME_META,
+            file_name,
+            content_type: "text/csv",
+            estimated_rows: plan.estimated_rows,
+            estimated_bytes: plan.estimated_bytes,
+            coverage_complete: plan.coverage.complete,
+            covered_until: plan
+                .coverage
+                .covered_until_ns
+                .map(archive_flush::ns_to_rfc3339),
+            archive_flush: plan.coverage.flush,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -246,6 +299,10 @@ struct AppState {
     mode: ExporterMode,
     /// Root of the Parquet archive (`PARQUET_DIR`).
     parquet_root: Arc<PathBuf>,
+    /// Asks the archiver to close its open files before an export of recent data.
+    /// `None` in direct mode, which has no NATS connection, and when
+    /// `EXPORT_FLUSH_TIMEOUT_SECS` is `0`.
+    flusher: Option<Arc<dyn ArchiveFlusher>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -558,6 +615,7 @@ async fn main() -> Result<()> {
             let state = AppState {
                 mode,
                 parquet_root: Arc::new(root_path),
+                flusher: None,
             };
 
             let app = Router::new()
@@ -680,10 +738,6 @@ fn sanitize_token(raw: &str) -> String {
 /// `BOX_ID` is set, or if the subscription cannot be created.
 async fn run_worker(parquet_root: PathBuf) -> Result<()> {
     let client = connect_nats_from_env().await?;
-    let state = AppState {
-        mode: ExporterMode::Worker,
-        parquet_root: Arc::new(parquet_root),
-    };
     let nats_subject = std::env::var("NATS_SUBJECT").unwrap_or_else(|_| "avenars".to_string());
     let site_id = std::env::var("SITE_ID").unwrap_or_else(|_| "unknown-site".to_string());
     let box_id = worker_box_id_from_env()?;
@@ -702,6 +756,32 @@ async fn run_worker(parquet_root: PathBuf) -> Result<()> {
         Some(&source_type),
         source_id.as_deref(),
     );
+    let flush_subject = subjects::archive_flush_subject(
+        &nats_subject,
+        asset,
+        Some(&site_id),
+        Some(&box_id),
+        labjack_name.as_deref(),
+        Some(&source_type),
+        source_id.as_deref(),
+    );
+    let flush_timeout = flush_timeout_from_env()?;
+    let flusher: Option<Arc<dyn ArchiveFlusher>> = flush_timeout.map(|timeout| {
+        println!(
+            "[exporter] flushing the archiver on '{flush_subject}' before exports of recent data (timeout {}s)",
+            timeout.as_secs_f64()
+        );
+        Arc::new(NatsFlusher {
+            client: client.clone(),
+            subject: flush_subject.clone(),
+            timeout,
+        }) as Arc<dyn ArchiveFlusher>
+    });
+    let state = AppState {
+        mode: ExporterMode::Worker,
+        parquet_root: Arc::new(parquet_root),
+        flusher,
+    };
     let mut subscriber = client
         .subscribe(subject.clone())
         .await
@@ -749,7 +829,10 @@ async fn run_worker(parquet_root: PathBuf) -> Result<()> {
 /// Every frame is published to `reply` with the header `Avena-Export-Frame` set to
 /// the frame name. The sequence is:
 ///
-/// 1. `meta`: JSON `{"type":"meta","fileName":...,"contentType":"text/csv"}`.
+/// 1. `meta`: JSON [`MetaFrame`], `{"type":"meta","fileName":...,"contentType":"text/csv",
+///    "estimatedRows":N,"estimatedBytes":N,"coverageComplete":bool,"coveredUntil":...,
+///    "archiveFlush":...}`, sent after [`plan_export`] (which may first wait for the
+///    archiver's flush reply).
 /// 2. `chunk` (one or more): raw CSV bytes, not JSON. The first chunk starts with
 ///    the header line. See [`NatsCsvStreamer`] for sizes and acks.
 /// 3. `summary`: JSON `{"type":"summary","bytesSent":N,"missingChannels":[...]}`.
@@ -829,15 +912,21 @@ async fn process_nats_request(
         )
     });
 
+    let plan = plan_export(
+        &state.parquet_root,
+        state.flusher.as_deref(),
+        req.asset,
+        &req.channels,
+        start,
+        end,
+        ExportFilters::from_request(&req).is_some(),
+    )
+    .await;
     publish_nats_json(
         &nc,
         reply.clone(),
         EXPORT_FRAME_META,
-        &json!({
-            "type": "meta",
-            "fileName": file_name,
-            "contentType": "text/csv"
-        }),
+        &serde_json::to_value(MetaFrame::new(&file_name, &plan))?,
     )
     .await?;
 
@@ -1015,7 +1104,17 @@ async fn serve_export_request<S: ExportSink + Send>(
         )
     });
 
-    sink.send_meta(&file_name, "text/csv").await?;
+    let plan = plan_export(
+        parquet_root,
+        None,
+        req.asset,
+        &req.channels,
+        start,
+        end,
+        ExportFilters::from_request(&req).is_some(),
+    )
+    .await;
+    sink.send_meta(&MetaFrame::new(&file_name, &plan)).await?;
 
     let mut stream = CsvStreamer::new(sink, req.asset, start, end)
         .with_filters(ExportFilters::from_request(&req));
@@ -1035,9 +1134,8 @@ trait ExportSink {
     ///
     /// # Arguments
     ///
-    /// * `file_name` - Suggested download file name.
-    /// * `content_type` - MIME type of the payload.
-    async fn send_meta(&mut self, file_name: &str, content_type: &str) -> Result<()>;
+    /// * `meta` - File name, content type, size estimate and coverage.
+    async fn send_meta(&mut self, meta: &MetaFrame<'_>) -> Result<()>;
     /// Sends one CSV payload chunk.
     ///
     /// # Arguments
@@ -1093,13 +1191,9 @@ impl WebSocketSink {
 #[async_trait]
 impl ExportSink for WebSocketSink {
     /// Sends metadata as a text JSON WebSocket message ([`MetaFrame`]).
-    async fn send_meta(&mut self, file_name: &str, content_type: &str) -> Result<()> {
+    async fn send_meta(&mut self, meta: &MetaFrame<'_>) -> Result<()> {
         self.socket
-            .send(Message::Text(serde_json::to_string(&MetaFrame {
-                frame_type: EXPORT_FRAME_META,
-                file_name,
-                content_type,
-            })?))
+            .send(Message::Text(serde_json::to_string(meta)?))
             .await?;
         Ok(())
     }
@@ -2665,6 +2759,441 @@ fn read_merged_rows(group: &[FileSpan], from_ns: i64, to_ns: i64) -> MergedRows 
     MergedRows { calibrations, rows }
 }
 
+/// Default wait for the archiver's flush reply (10 s).
+const DEFAULT_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// CSV bytes assumed per row for [`MetaFrame::estimated_bytes`].
+///
+/// A row is an RFC 3339 timestamp with nanoseconds and offset (35 bytes), the
+/// channel (`ch08`), the raw and calibrated values (up to 17 significant digits
+/// each) and the calibration id, with commas and a newline: about 85 bytes for
+/// LabJack readings.
+const ESTIMATED_ROW_BYTES: u64 = 85;
+/// Extra bytes assumed per row for the `filtered_value` column.
+const ESTIMATED_FILTERED_ROW_BYTES: u64 = 20;
+
+/// Reads `EXPORT_FLUSH_TIMEOUT_SECS`: how long to wait for the archiver's flush
+/// reply. Default 10. `0` turns flush requests off.
+///
+/// # Errors
+///
+/// Returns an error if the value is not a non-negative number of seconds.
+fn flush_timeout_from_env() -> Result<Option<std::time::Duration>> {
+    let Ok(raw) = std::env::var("EXPORT_FLUSH_TIMEOUT_SECS") else {
+        return Ok(Some(DEFAULT_FLUSH_TIMEOUT));
+    };
+    let secs: f64 = raw
+        .trim()
+        .parse()
+        .ok()
+        .filter(|s: &f64| s.is_finite() && *s >= 0.0)
+        .ok_or_else(|| {
+            anyhow!("EXPORT_FLUSH_TIMEOUT_SECS must be a number of seconds, got '{raw}'")
+        })?;
+    Ok((secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs)))
+}
+
+/// What came of asking the archiver to flush before an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum FlushStatus {
+    /// Closed files already cover the range; nothing was asked.
+    NotNeeded,
+    /// The archiver closed its open files and answered.
+    Flushed,
+    /// Nobody listens on the flush subject (archiver stopped, or older than flush
+    /// support). The export has what was on disk.
+    NoArchiver,
+    /// The archiver did not answer in time. The export has what was on disk.
+    Timeout,
+    /// The request failed otherwise, or the archiver refused it.
+    Failed,
+    /// This exporter cannot ask (direct mode, or flush requests turned off).
+    Unavailable,
+}
+
+/// Sends a flush request to the archiver and waits for its reply.
+#[async_trait]
+trait ArchiveFlusher: Send + Sync {
+    /// Asks the archiver to close its open files.
+    ///
+    /// # Returns
+    ///
+    /// The reply, or the status that explains why there is none.
+    async fn flush(&self, request: &FlushRequest) -> std::result::Result<FlushReply, FlushStatus>;
+}
+
+/// [`ArchiveFlusher`] over core NATS request/reply.
+struct NatsFlusher {
+    /// Connected NATS client.
+    client: async_nats::Client,
+    /// Flush subject, from [`subjects::archive_flush_subject`].
+    subject: String,
+    /// Longest wait for the reply.
+    timeout: std::time::Duration,
+}
+
+#[async_trait]
+impl ArchiveFlusher for NatsFlusher {
+    /// Sends the request with [`async_nats::Client::send_request`] and parses the
+    /// JSON reply. A refusal (`error` set) counts as [`FlushStatus::Failed`].
+    async fn flush(&self, request: &FlushRequest) -> std::result::Result<FlushReply, FlushStatus> {
+        use async_nats::client::RequestErrorKind;
+        let payload = serde_json::to_vec(request).map_err(|_| FlushStatus::Failed)?;
+        let sent = self.client.send_request(
+            self.subject.clone(),
+            async_nats::Request::new()
+                .payload(payload.into())
+                .timeout(Some(self.timeout)),
+        );
+        let message = match tokio::time::timeout(self.timeout, sent).await {
+            Err(_) => return Err(FlushStatus::Timeout),
+            Ok(Err(err)) => {
+                eprintln!("[exporter] flush request on {} failed: {err}", self.subject);
+                return Err(match err.kind() {
+                    RequestErrorKind::TimedOut => FlushStatus::Timeout,
+                    RequestErrorKind::NoResponders => FlushStatus::NoArchiver,
+                    RequestErrorKind::Other => FlushStatus::Failed,
+                });
+            }
+            Ok(Ok(message)) => message,
+        };
+        let reply: FlushReply = serde_json::from_slice(&message.payload).map_err(|err| {
+            eprintln!("[exporter] invalid flush reply: {err}");
+            FlushStatus::Failed
+        })?;
+        if let Some(error) = &reply.error {
+            eprintln!("[exporter] archiver refused the flush: {error}");
+            return Err(FlushStatus::Failed);
+        }
+        Ok(reply)
+    }
+}
+
+/// How far an export's range is on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Coverage {
+    /// Whether every channel with data has it on disk up to the range's end (or the
+    /// request time, if earlier).
+    complete: bool,
+    /// Latest time up to which every channel with data has it on disk.
+    covered_until_ns: Option<i64>,
+    /// What came of asking the archiver to flush.
+    flush: FlushStatus,
+}
+
+/// What is known about an export before its first row is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportPlan {
+    /// See [`MetaFrame::estimated_rows`].
+    estimated_rows: u64,
+    /// See [`MetaFrame::estimated_bytes`].
+    estimated_bytes: u64,
+    /// How far the range is on disk.
+    coverage: Coverage,
+}
+
+/// Part files (`*.parquet`) of one channel-day folder, newest part index first.
+fn part_files_newest_first(day_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(day_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(usize, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".parquet"))
+        })
+        .map(|path| {
+            let index = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("part-"))
+                .and_then(|n| n.split('.').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            (index, path)
+        })
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    files.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Finds the latest sample time of a channel in closed files.
+///
+/// Looks at the day folders from `last_day` back to `first_day` and stops at the
+/// first one that holds data, since days partition samples by their UTC date. Within
+/// it every file's footer is read (newest part first), stopping early at a file that
+/// reaches `enough_ns`.
+///
+/// # Arguments
+///
+/// * `root` - Root of the Parquet archive.
+/// * `asset` - Asset number.
+/// * `channel` - LabJack channel.
+/// * `first_day` - Earliest day folder to look at.
+/// * `last_day` - Latest day folder to look at.
+/// * `enough_ns` - Stop as soon as a file reaches this time.
+///
+/// # Returns
+///
+/// The latest sample time found (at least `enough_ns` when it stopped early), or
+/// `None` when none of the days holds data.
+fn newest_on_disk(
+    root: &Path,
+    asset: u32,
+    channel: u8,
+    first_day: NaiveDate,
+    last_day: NaiveDate,
+    enough_ns: i64,
+) -> Option<i64> {
+    let mut day = last_day;
+    while day >= first_day {
+        let day_dir = root
+            .join(format!("asset{asset:03}"))
+            .join(day.format("%Y-%m-%d").to_string())
+            .join(format!("ch{channel:02}"));
+        let mut newest = None;
+        for path in part_files_newest_first(&day_dir) {
+            if let Ok(Some((_, max_ns))) = file_time_span(&path) {
+                newest = newest.max(Some(max_ns));
+                if max_ns >= enough_ns {
+                    return newest;
+                }
+            }
+        }
+        if newest.is_some() {
+            return newest;
+        }
+        day = day.pred_opt()?;
+    }
+    None
+}
+
+/// Latest time on disk of each channel, for the days from `end`'s to tomorrow's.
+fn disk_coverage(
+    root: &Path,
+    asset: u32,
+    channels: &[u8],
+    end: DateTime<Utc>,
+    target_ns: i64,
+) -> Vec<(u8, Option<i64>)> {
+    let first_day = end.date_naive();
+    let last_day = Utc::now()
+        .date_naive()
+        .succ_opt()
+        .unwrap_or(first_day)
+        .max(first_day);
+    channels
+        .iter()
+        .map(|&ch| {
+            (
+                ch,
+                newest_on_disk(root, asset, ch, first_day, last_day, target_ns),
+            )
+        })
+        .collect()
+}
+
+/// Makes sure the archive holds an export's range, as far as it can, before it is read.
+///
+/// The range must be on disk up to its end, or up to now for an end in the future
+/// (the target). When the closed files of some channel stop before the target, the
+/// archiver still holds the rest in its open file, so `flusher` is asked to close
+/// those channels' files (see [`archive_flush`]) and the files are looked at again.
+/// Without a flusher, or when it fails or times out, the export goes ahead with what
+/// is on disk and the coverage says how far that reaches.
+///
+/// A channel with no data on disk at all does not make the coverage incomplete once
+/// the archiver has answered: it has nothing for it either, and the export reports
+/// it as a missing channel.
+///
+/// # Arguments
+///
+/// * `root` - Root of the Parquet archive.
+/// * `flusher` - How to reach the archiver, if possible.
+/// * `asset` - Asset number.
+/// * `channels` - Requested channels.
+/// * `end` - Inclusive end of the range.
+/// * `now` - Time of the request.
+async fn ensure_coverage(
+    root: &Path,
+    flusher: Option<&dyn ArchiveFlusher>,
+    asset: u32,
+    channels: &[u8],
+    end: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Coverage {
+    let target_ns = datetime_to_unix_ns(end.min(now));
+    let scan = |channels: Vec<u8>| {
+        let root = root.to_path_buf();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                disk_coverage(&root, asset, &channels, end, target_ns)
+            })
+            .await
+            .unwrap_or_default()
+        }
+    };
+    let mut coverage = scan(channels.to_vec()).await;
+    let short: Vec<u8> = coverage
+        .iter()
+        .filter(|(_, c)| c.is_none_or(|c| c < target_ns))
+        .map(|(ch, _)| *ch)
+        .collect();
+    let flush = if short.is_empty() {
+        FlushStatus::NotNeeded
+    } else if let Some(flusher) = flusher {
+        let request = FlushRequest {
+            asset: Some(asset),
+            channels: short.clone(),
+            until_ns: Some(target_ns),
+        };
+        match flusher.flush(&request).await {
+            Ok(reply) => {
+                let rescanned = scan(short).await;
+                for (ch, covered) in coverage.iter_mut() {
+                    if let Some((_, again)) = rescanned.iter().find(|(c, _)| c == ch) {
+                        *covered = (*covered).max(*again).max(reply.channel_coverage(*ch));
+                    }
+                }
+                FlushStatus::Flushed
+            }
+            Err(status) => status,
+        }
+    } else {
+        FlushStatus::Unavailable
+    };
+    let archiver_answered = matches!(flush, FlushStatus::Flushed | FlushStatus::NotNeeded);
+    let complete = coverage.iter().all(|(_, c)| match c {
+        Some(c) => *c >= target_ns,
+        None => archiver_answered,
+    });
+    Coverage {
+        complete,
+        covered_until_ns: coverage.iter().filter_map(|(_, c)| *c).min(),
+        flush,
+    }
+}
+
+/// Number of rows of one file, with its timestamp span, from its footer.
+///
+/// # Returns
+///
+/// `(rows, min_ns, max_ns)`, or `None` for a file with no rows.
+///
+/// # Errors
+///
+/// As [`file_time_span`].
+fn file_rows_and_span(path: &Path) -> Result<Option<(u64, i64, i64)>> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open parquet file {}", path.display()))?;
+    let reader = SerializedFileReader::new(file)
+        .with_context(|| format!("failed to create reader for {}", path.display()))?;
+    let rows = u64::try_from(reader.metadata().file_metadata().num_rows()).unwrap_or(0);
+    drop(reader);
+    Ok(file_time_span(path)?.map(|(min, max)| (rows, min, max)))
+}
+
+/// Estimates how many rows an export holds, from the files' footers alone.
+///
+/// Every `.parquet` file of the requested channels and days counts with its row
+/// count, scaled by the share of its time span inside `[start_ns, end_ns]`, so a file
+/// half inside the range counts half. Duplicate copies of samples (see
+/// [`overlapping_file_groups`]) are counted every time, so the estimate can be high
+/// for such folders. Unreadable files are left out.
+///
+/// # Arguments
+///
+/// * `root` - Root of the Parquet archive.
+/// * `asset` - Asset number.
+/// * `channels` - Requested channels.
+/// * `start_ns` - Inclusive range start, Unix nanoseconds.
+/// * `end_ns` - Inclusive range end, Unix nanoseconds.
+fn estimate_rows(root: &Path, asset: u32, channels: &[u8], start_ns: i64, end_ns: i64) -> u64 {
+    let days = date_range(
+        DateTime::<Utc>::from_timestamp_nanos(start_ns).date_naive(),
+        DateTime::<Utc>::from_timestamp_nanos(end_ns).date_naive(),
+    );
+    let mut rows = 0.0_f64;
+    for &channel in channels {
+        for day in &days {
+            let day_dir = root
+                .join(format!("asset{asset:03}"))
+                .join(day.format("%Y-%m-%d").to_string())
+                .join(format!("ch{channel:02}"));
+            for path in part_files_newest_first(&day_dir) {
+                let Ok(Some((count, min_ns, max_ns))) = file_rows_and_span(&path) else {
+                    continue;
+                };
+                if max_ns < start_ns || min_ns > end_ns {
+                    continue;
+                }
+                let share = if max_ns == min_ns {
+                    1.0
+                } else {
+                    let inside = (max_ns.min(end_ns) as f64) - (min_ns.max(start_ns) as f64);
+                    (inside / (max_ns as f64 - min_ns as f64)).clamp(0.0, 1.0)
+                };
+                rows += count as f64 * share;
+            }
+        }
+    }
+    rows.round() as u64
+}
+
+/// Prepares an export: brings the archive up to date (see [`ensure_coverage`]) and
+/// estimates its size (see [`estimate_rows`]), for the `meta` frame.
+///
+/// # Arguments
+///
+/// * `root` - Root of the Parquet archive.
+/// * `flusher` - How to reach the archiver, if possible.
+/// * `asset` - Asset number.
+/// * `channels` - Requested channels.
+/// * `start` - Inclusive start of the range.
+/// * `end` - Inclusive end of the range.
+/// * `filtered` - Whether the export may have a `filtered_value` column.
+async fn plan_export(
+    root: &Path,
+    flusher: Option<&dyn ArchiveFlusher>,
+    asset: u32,
+    channels: &[u8],
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    filtered: bool,
+) -> ExportPlan {
+    let coverage = ensure_coverage(root, flusher, asset, channels, end, Utc::now()).await;
+    let estimated_rows = {
+        let root = root.to_path_buf();
+        let channels = channels.to_vec();
+        let (start_ns, end_ns) = (datetime_to_unix_ns(start), datetime_to_unix_ns(end));
+        tokio::task::spawn_blocking(move || {
+            estimate_rows(&root, asset, &channels, start_ns, end_ns)
+        })
+        .await
+        .unwrap_or(0)
+    };
+    let header = if filtered {
+        CSV_HEADER_FILTERED.len()
+    } else {
+        CSV_HEADER.len()
+    } as u64;
+    let per_row = ESTIMATED_ROW_BYTES
+        + if filtered {
+            ESTIMATED_FILTERED_ROW_BYTES
+        } else {
+            0
+        };
+    ExportPlan {
+        estimated_rows,
+        estimated_bytes: header + estimated_rows.saturating_mul(per_row),
+        coverage,
+    }
+}
+
 /// Parses an RFC 3339 start/end range into UTC instants.
 ///
 /// Does not check the order of the two instants; callers do that.
@@ -2769,6 +3298,7 @@ mod tests {
         let state = AppState {
             mode: ExporterMode::Worker,
             parquet_root: Arc::new(root.clone()),
+            flusher: None,
         };
         let worker = tokio::spawn(process_nats_request(
             client.clone(),
@@ -2980,7 +3510,7 @@ mod tests {
 
     #[async_trait]
     impl ExportSink for CollectingSink {
-        async fn send_meta(&mut self, _file_name: &str, _content_type: &str) -> Result<()> {
+        async fn send_meta(&mut self, _meta: &MetaFrame<'_>) -> Result<()> {
             Ok(())
         }
         async fn send_chunk(&mut self, data: Vec<u8>) -> Result<()> {
@@ -3611,7 +4141,7 @@ mod tests {
 
     #[async_trait]
     impl ExportSink for CountingSink {
-        async fn send_meta(&mut self, _file_name: &str, _content_type: &str) -> Result<()> {
+        async fn send_meta(&mut self, _meta: &MetaFrame<'_>) -> Result<()> {
             Ok(())
         }
         async fn send_chunk(&mut self, data: Vec<u8>) -> Result<()> {
@@ -3891,6 +4421,295 @@ mod tests {
             .unwrap();
         let pulse: f64 = pulse.rsplit_once(',').unwrap().1.parse().unwrap();
         assert!((pulse - 1.25).abs() < 0.1, "pulse {pulse}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Test flusher: records each request and answers with `answer`.
+    struct MockFlusher {
+        calls: std::sync::Mutex<Vec<FlushRequest>>,
+        answer: Box<
+            dyn Fn(&FlushRequest) -> std::result::Result<FlushReply, FlushStatus> + Send + Sync,
+        >,
+    }
+
+    #[async_trait]
+    impl ArchiveFlusher for MockFlusher {
+        async fn flush(
+            &self,
+            request: &FlushRequest,
+        ) -> std::result::Result<FlushReply, FlushStatus> {
+            self.calls.lock().unwrap().push(request.clone());
+            (self.answer)(request)
+        }
+    }
+
+    fn mock(
+        answer: impl Fn(&FlushRequest) -> std::result::Result<FlushReply, FlushStatus>
+        + Send
+        + Sync
+        + 'static,
+    ) -> MockFlusher {
+        MockFlusher {
+            calls: Default::default(),
+            answer: Box::new(answer),
+        }
+    }
+
+    /// A test archive with samples 0..2000 (200 s at 10 Hz) on channels 8 and 9.
+    fn coverage_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("exporter-{tag}-{}", uuid::Uuid::new_v4()));
+        let day = root
+            .join("asset1001")
+            .join(at(DAY_START).date_naive().format("%Y-%m-%d").to_string());
+        for ch in ["ch08", "ch09"] {
+            write_part(&day.join(ch), 1, &samples(0, 1000), IDENTITY);
+            write_part(&day.join(ch), 2, &samples(1000, 1000), IDENTITY);
+        }
+        root
+    }
+
+    /// The archiver is asked only when the closed files of a channel stop before the
+    /// range's end (or before now, when that is earlier), only for those channels,
+    /// and the files are looked at again after its reply.
+    #[tokio::test]
+    async fn flush_is_requested_only_when_closed_files_stop_short() {
+        let root = coverage_root("coverage");
+        let last = DAY_START + 1999 * STEP;
+        let now = at(DAY_START + 3000 * STEP);
+        let flusher = mock(|_| panic!("not needed"));
+
+        let covered =
+            ensure_coverage(&root, Some(&flusher), 1001, &[8, 9], at(last - STEP), now).await;
+        assert_eq!(
+            covered,
+            Coverage {
+                complete: true,
+                covered_until_ns: Some(last),
+                flush: FlushStatus::NotNeeded
+            }
+        );
+        // An end in the future only needs data up to now.
+        let early_now = at(last - 10 * STEP);
+        let future = ensure_coverage(
+            &root,
+            Some(&flusher),
+            1001,
+            &[8, 9],
+            at(DAY_START + 86_000 * STEP),
+            early_now,
+        )
+        .await;
+        assert_eq!(future.flush, FlushStatus::NotNeeded);
+        assert!(future.complete);
+
+        // Channel 9's open file holds samples up to 250 s; the archiver closes it.
+        let day = root
+            .join("asset1001")
+            .join(at(DAY_START).date_naive().format("%Y-%m-%d").to_string());
+        let root_for_mock = day.clone();
+        let flusher = mock(move |req| {
+            write_part(
+                &root_for_mock.join("ch09"),
+                3,
+                &samples(2000, 500),
+                IDENTITY,
+            );
+            Ok(FlushReply::from_channels(
+                1001,
+                req.channels
+                    .iter()
+                    .map(|&channel| archive_flush::ChannelFlushReport {
+                        channel,
+                        covered_until_ns: Some(DAY_START + 2499 * STEP),
+                        outcome: archive_flush::FlushOutcome::Closed,
+                    })
+                    .collect(),
+            ))
+        });
+        write_part(&day.join("ch08"), 3, &samples(2000, 600), IDENTITY);
+        let end = at(DAY_START + 2400 * STEP);
+        let flushed = ensure_coverage(&root, Some(&flusher), 1001, &[8, 9], end, now).await;
+        let calls = flusher.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![FlushRequest {
+                asset: Some(1001),
+                channels: vec![9],
+                until_ns: Some(DAY_START + 2400 * STEP)
+            }]
+        );
+        assert_eq!(
+            flushed,
+            Coverage {
+                complete: true,
+                covered_until_ns: Some(DAY_START + 2499 * STEP),
+                flush: FlushStatus::Flushed
+            }
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Without an answer from the archiver the export goes ahead with what is on
+    /// disk, and the coverage says how far it reaches.
+    #[tokio::test]
+    async fn export_carries_on_when_the_archiver_does_not_answer() {
+        let root = coverage_root("no-answer");
+        let last = DAY_START + 1999 * STEP;
+        let now = at(DAY_START + 3000 * STEP);
+        let end = at(DAY_START + 2500 * STEP);
+        for (flusher, status) in [
+            (
+                Some(mock(|_| Err(FlushStatus::Timeout))),
+                FlushStatus::Timeout,
+            ),
+            (
+                Some(mock(|_| Err(FlushStatus::NoArchiver))),
+                FlushStatus::NoArchiver,
+            ),
+            (None, FlushStatus::Unavailable),
+        ] {
+            let coverage = ensure_coverage(
+                &root,
+                flusher.as_ref().map(|f| f as &dyn ArchiveFlusher),
+                1001,
+                &[8, 9, 10],
+                end,
+                now,
+            )
+            .await;
+            assert_eq!(
+                coverage,
+                Coverage {
+                    complete: false,
+                    covered_until_ns: Some(last),
+                    flush: status
+                }
+            );
+        }
+        // A channel without any data does not hold the coverage back once the
+        // archiver has answered: it is reported as missing instead.
+        let flusher = mock(|_| Ok(FlushReply::from_channels(1001, vec![])));
+        let coverage = ensure_coverage(&root, Some(&flusher), 1001, &[10], end, now).await;
+        assert_eq!(
+            coverage,
+            Coverage {
+                complete: true,
+                covered_until_ns: None,
+                flush: FlushStatus::Flushed
+            }
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The NATS flusher tells no responder, a silent archiver (after its timeout), a
+    /// refusal and a good reply apart.
+    #[tokio::test]
+    async fn nats_flusher_handles_no_responder_timeout_and_replies() {
+        let Some(server) = crate::test_nats::TestNats::start("nats_flusher") else {
+            return;
+        };
+        let client = async_nats::connect(&server.url).await.unwrap();
+        let flusher = |subject: &str| NatsFlusher {
+            client: client.clone(),
+            subject: subject.to_string(),
+            timeout: std::time::Duration::from_millis(400),
+        };
+        let request = FlushRequest {
+            asset: Some(1001),
+            channels: vec![8],
+            until_ns: Some(5),
+        };
+
+        let started = Instant::now();
+        assert_eq!(
+            flusher("a.none.archive.flush").flush(&request).await,
+            Err(FlushStatus::NoArchiver)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(400));
+
+        let _silent = client.subscribe("a.silent.archive.flush").await.unwrap();
+        client.flush().await.unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            flusher("a.silent.archive.flush").flush(&request).await,
+            Err(FlushStatus::Timeout)
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(350));
+
+        for (subject, reply, expected) in [
+            (
+                "a.refuse.archive.flush",
+                FlushReply::refused(7, "wrong asset"),
+                Err(FlushStatus::Failed),
+            ),
+            (
+                "a.good.archive.flush",
+                FlushReply::from_channels(1001, vec![]),
+                Ok(FlushReply::from_channels(1001, vec![])),
+            ),
+        ] {
+            let mut sub = client.subscribe(subject).await.unwrap();
+            client.flush().await.unwrap();
+            let responder = client.clone();
+            let body = serde_json::to_vec(&reply).unwrap();
+            let serve = tokio::spawn(async move {
+                let msg = sub.next().await.unwrap();
+                let got: FlushRequest = serde_json::from_slice(&msg.payload).unwrap();
+                assert_eq!(got.channels, vec![8]);
+                responder
+                    .publish(msg.reply.unwrap(), body.into())
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(flusher(subject).flush(&request).await, expected);
+            serve.await.unwrap();
+        }
+    }
+
+    /// The estimate counts the rows of the files in range, scaled for files partly
+    /// inside it, and lands near the real CSV size.
+    #[tokio::test]
+    async fn meta_estimate_follows_footer_row_counts() {
+        let root = coverage_root("estimate");
+        let all = (DAY_START - STEP, DAY_START + 3000 * STEP);
+        assert_eq!(estimate_rows(&root, 1001, &[8, 9], all.0, all.1), 4000);
+        assert_eq!(estimate_rows(&root, 1001, &[8], all.0, all.1), 2000);
+        // Half of part 1 and all of part 2: 500 + 1000 rows, give or take one.
+        let half = estimate_rows(&root, 1001, &[8], DAY_START + 500 * STEP, all.1);
+        assert!((1499..=1501).contains(&half), "{half}");
+        assert_eq!(
+            estimate_rows(&root, 1001, &[8], DAY_START + 5000 * STEP, all.1),
+            0
+        );
+        assert_eq!(estimate_rows(&root, 1001, &[11], all.0, all.1), 0);
+
+        let plan = plan_export(&root, None, 1001, &[8, 9], at(all.0), at(all.1), false).await;
+        assert_eq!(plan.estimated_rows, 4000);
+        assert_eq!(plan.coverage.flush, FlushStatus::Unavailable);
+        let actual: usize = export_chunks(&root, 1001, &[8, 9], all.0, all.1)
+            .await
+            .iter()
+            .map(Vec::len)
+            .sum();
+        let ratio = plan.estimated_bytes as f64 / actual as f64;
+        assert!(
+            (0.5..2.0).contains(&ratio),
+            "estimate {} for {actual} bytes",
+            plan.estimated_bytes
+        );
+
+        let meta = serde_json::to_value(MetaFrame::new("x.csv", &plan)).unwrap();
+        assert_eq!(meta["type"], "meta");
+        assert_eq!(meta["fileName"], "x.csv");
+        assert_eq!(meta["contentType"], "text/csv");
+        assert_eq!(meta["estimatedRows"], 4000);
+        assert_eq!(meta["estimatedBytes"], plan.estimated_bytes);
+        assert_eq!(meta["coverageComplete"], plan.coverage.complete);
+        assert_eq!(meta["archiveFlush"], "unavailable");
+        assert_eq!(
+            meta["coveredUntil"],
+            archive_flush::ns_to_rfc3339(DAY_START + 1999 * STEP)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

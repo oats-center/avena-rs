@@ -62,7 +62,12 @@ seconds.
 
 - The exporter must be running: `systemctl status avena-exporter`.
 - An empty result for a channel means there are no closed Parquet files in that
-  range. The current five-minute window is not exported until it closes.
+  range. The exporter asks the archiver to close its open files before an
+  export of recent data; if the dialog says "Archived data ends at …" with "the
+  archiver did not answer", check `systemctl status avena-archiver` and the
+  exporter log for `flush request on … failed` (no responders means the
+  archiver is down or older than flush support, or the service user may not
+  publish on `*.archive.flush`).
 - "No exporter is listening on …" (in the webapp) or an immediate
   no-responders error (from other NATS clients) means nothing is subscribed to
   the export subject: the exporter is down or the box is offline.

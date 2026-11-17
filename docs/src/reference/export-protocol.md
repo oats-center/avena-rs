@@ -43,7 +43,7 @@ Replies go to the request's reply inbox. Each carries the header
 
 | Frame | Body | When |
 |---|---|---|
-| `meta` | `{"type":"meta","fileName":"…","contentType":"text/csv"}` | First, once the request is accepted |
+| `meta` | `{"type":"meta","fileName":"…","contentType":"text/csv",…}`, see [below](#meta-frame) | First, once the request is accepted and the archive is up to date |
 | `chunk` | raw CSV bytes | One or more, each up to about 512 KiB |
 | `summary` | `{"type":"summary","bytesSent":N,"missingChannels":[…]}` | After the last chunk |
 | `complete` | `{"type":"complete"}` | Last |
@@ -52,6 +52,32 @@ Replies go to the request's reply inbox. Each carries the header
 `missingChannels` lists requested channels for which no rows fell in the
 range. The first chunk always starts with the CSV header, so even an export
 with no data returns one chunk.
+
+## Meta frame
+
+```json
+{"type": "meta", "fileName": "mu1-noon.csv", "contentType": "text/csv",
+ "estimatedRows": 7200000, "estimatedBytes": 612000062,
+ "coverageComplete": true, "coveredUntil": "2026-09-22T12:30:00.004+00:00",
+ "archiveFlush": "flushed"}
+```
+
+| Field | Meaning |
+|---|---|
+| `estimatedRows` | Rows expected: the row counts in the footers of the files in range, scaled for files partly inside it. Duplicate copies count each time. |
+| `estimatedBytes` | CSV bytes expected (about 85 per row, 105 with filtered values, plus the header). For a progress bar only; the real size can differ either way. |
+| `coverageComplete` | Every channel with data has it on disk up to `end`, or up to the time of the request when `end` is later. |
+| `coveredUntil` | Time up to which every channel with data has it on disk; `null` when none has any. |
+| `archiveFlush` | `not-needed` (closed files already reached the end), `flushed` (the archiver closed its open files first, see [Archive flush](subjects.md#archive-flush)), `no-archiver`, `timeout`, `failed`, or `unavailable` (direct mode, or flushing turned off). |
+
+The archiver keeps each channel's newest samples (up to one five-minute window)
+in an open file. When the closed files stop before the end of the range, the
+exporter asks the archiver to close them first and waits up to 10 s for it, so
+the `meta` frame can take that long. If the archiver does not answer, the
+export has what was on disk and `coverageComplete` is `false`.
+
+All five fields are new. Exporters before them send only `fileName` and
+`contentType`; clients must treat the rest as optional.
 
 ## CSV
 

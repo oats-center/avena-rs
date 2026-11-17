@@ -98,6 +98,47 @@ describe('ExportJob', () => {
         expect(h.log.slice(2)).toEqual(['download', 'file closed', 'connection closed']);
     });
 
+    it('tracks progress against the exporter estimate, and without one leaves it unknown', async () => {
+        const h = harness({ picker: false });
+        const run = h.job.start(form, session);
+        await settle();
+        h.seen.options!.onProgress!(100);
+        expect(h.job.state).toEqual({ s: 'running', received: 100 });
+        h.seen.options!.onMeta!(1000, { complete: true, coveredUntil: null });
+        expect(h.job.state).toEqual({ s: 'running', received: 100, estimated: 1000 });
+        h.seen.options!.onProgress!(400);
+        expect(h.job.state).toEqual({ s: 'running', received: 400, estimated: 1000 });
+        h.download.resolve({ ...result, coverage: { complete: true, coveredUntil: '2026-01-01T00:01:00Z' } });
+        await run;
+        expect(h.job.state).toEqual({ s: 'done', size: 3, missing: [] });
+
+        // An older exporter: no meta fields, so no estimate and no coverage note.
+        const old = harness({ picker: false });
+        const oldRun = old.job.start(form, session);
+        await settle();
+        old.seen.options!.onMeta!(undefined, undefined);
+        old.seen.options!.onProgress!(400);
+        expect(old.job.state).toEqual({ s: 'running', received: 400 });
+        old.download.resolve(result);
+        await oldRun;
+        expect(old.job.state).toEqual({ s: 'done', size: 3, missing: [] });
+    });
+
+    it('says when the archive ended before the range did', async () => {
+        const h = harness({ picker: false });
+        const run = h.job.start(form, session);
+        await settle();
+        const until = new Date(2026, 0, 1, 0, 0, 30).toISOString();
+        h.download.resolve({ ...result, coverage: { complete: false, coveredUntil: until, archiveFlush: 'timeout' } });
+        await run;
+        expect(h.job.state).toEqual({
+            s: 'done',
+            size: 3,
+            missing: [],
+            coverage: 'Archived data ends at 00:00:30 (the archiver did not answer; try again shortly).'
+        });
+    });
+
     it('closes the connection and starts no export when the save dialog is dismissed', async () => {
         const h = harness();
         const run = h.job.start(form, session);

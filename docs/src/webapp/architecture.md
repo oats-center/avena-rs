@@ -339,11 +339,16 @@ The Download dialog on the plot page opens with the shown channels ticked and
 the range the plot shows: the capture on screen, else the time window ending
 at the newest sample. Presets fill in that range again ("On screen"), the
 window of the last trigger capture, or the last 5 minutes or hour. Times are to
-the second, in the browser's time zone, named beside the fields. The archive
-can be exported only up to its last closed file (`rotate_secs`, starting at
-multiples of it since the Unix epoch), so when the range ends in the file
-still being written, the dialog says when that data appears. It builds an
-export request and hands it to
+the second, in the browser's time zone, named beside the fields. Data up to the
+moment of the request can be exported: before reading, the exporter has the
+archiver close the file it is still writing (see [Archive
+flush](../reference/subjects.md#archive-flush)). Only if that does not work, or
+there is no data after some time, does the dialog stay open after the download
+and say where the archived data ends ("Archived data ends at 12:31:07"). While
+downloading, a progress bar compares the bytes received with the exporter's
+`estimatedBytes` from the `meta` frame, held below 100% until the export
+completes; an exporter that sends no estimate gets a moving (indeterminate)
+bar. It builds an export request and hands it to
 `downloadExportViaNats()` in `src/lib/exporter.ts`, which implements the client
 side of the [export protocol](../reference/export-protocol.md). It publishes the
 request with a reply inbox and an ack subject, acknowledges every chunk as it

@@ -74,8 +74,10 @@ Besides `ScopePlot`, the plot page uses two components.
   enabled channels are offered, and the "Filtered values" box shows when any
   has filters), `channels` (ticked at first), `ranges` (what the plot shows
   and the window of the last capture, for the presets), `job` and the callback
-  `onclose`. After a download that found no samples for some channels it stays
-  open and names them.
+  `onclose`. While downloading it shows a progress bar against the exporter's
+  size estimate (indeterminate without one) and the bytes received. After a
+  download that found no samples for some channels, or whose archive ended
+  before the range did, it stays open and says so.
 - **`CameraView`** plays the camera stream beside the plot when the server
   relays one.
 

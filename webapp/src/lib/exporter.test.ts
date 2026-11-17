@@ -193,4 +193,36 @@ describe('export onChunk hook', () => {
         const toAck = fake.published.filter((p) => p.subject === fake.ackSubject());
         expect(toAck.map((p) => p.frame ?? 'ack')).toEqual(['ack', 'ack']);
     });
+
+    it('passes the size estimate and archive coverage of the meta frame on, when there are any', async () => {
+        const fake = fakeNats();
+        const metas: unknown[][] = [];
+        const download = downloadExportViaNats(fake.nats, 'req', payload, { onMeta: (...args) => void metas.push(args) });
+        fake.json('meta', {
+            type: 'meta',
+            fileName: 'x.csv',
+            estimatedRows: 10,
+            estimatedBytes: 850,
+            coverageComplete: false,
+            coveredUntil: '2026-01-01T00:00:30+00:00',
+            archiveFlush: 'timeout'
+        });
+        fake.json('complete', { type: 'complete' });
+        const result = await download;
+        const coverage = { complete: false, coveredUntil: '2026-01-01T00:00:30+00:00', archiveFlush: 'timeout' };
+        expect(metas).toEqual([[850, coverage]]);
+        expect(result.coverage).toEqual(coverage);
+        expect(result.estimatedBytes).toBe(850);
+
+        // An exporter from before these fields.
+        const old = fakeNats();
+        const oldMetas: unknown[][] = [];
+        const oldDownload = downloadExportViaNats(old.nats, 'req', payload, { onMeta: (...args) => void oldMetas.push(args) });
+        old.json('meta', { type: 'meta', fileName: 'x.csv' });
+        old.json('complete', { type: 'complete' });
+        const oldResult = await oldDownload;
+        expect(oldMetas).toEqual([[undefined, undefined]]);
+        expect(oldResult.coverage).toBeUndefined();
+        expect(oldResult.estimatedBytes).toBeUndefined();
+    });
 });

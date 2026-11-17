@@ -54,6 +54,24 @@ export interface ExportRequestPayload {
   filters?: ChannelFilterMap;
 }
 
+/**
+ * How far the archive held the requested range when the export was read, from the
+ * `meta` frame. Before reading, the exporter asks the archiver to close the file it
+ * is still writing, so the export normally reaches the end of the range (or the time
+ * of the request, for an end in the future).
+ */
+export interface ExportCoverage {
+  /** Every channel with data has it up to the end of the range. */
+  complete: boolean;
+  /** RFC 3339 time up to which every channel with data has it, or `null` if none has any. */
+  coveredUntil: string | null;
+  /**
+   * What came of asking the archiver to close its open files: `not-needed`,
+   * `flushed`, `no-archiver`, `timeout`, `failed` or `unavailable`.
+   */
+  archiveFlush?: string;
+}
+
 /** Finished export assembled from the exporter's reply frames. */
 export interface ExportStreamResult {
   /**
@@ -76,6 +94,10 @@ export interface ExportStreamResult {
   size: number;
   /** Requested channels with no rows in the range, from the `summary` frame, else empty. */
   missingChannels: number[];
+  /** How far the archive reached, from the `meta` frame; absent from older exporters. */
+  coverage?: ExportCoverage;
+  /** The exporter's estimate of the CSV size in bytes; absent from older exporters. */
+  estimatedBytes?: number;
 }
 
 /** Optional callbacks and timeout for {@link downloadExportViaNats}. */
@@ -91,6 +113,12 @@ export interface ExportStreamOptions {
    * a `cancel` message is sent to the exporter.
    */
   onChunk?: (data: Uint8Array) => void | Promise<void>;
+  /**
+   * Called on the `meta` frame, before the first chunk, with the exporter's estimate
+   * of the CSV size in bytes (`undefined` from exporters that send none) and the
+   * archive coverage (`undefined` likewise).
+   */
+  onMeta?: (estimatedBytes: number | undefined, coverage: ExportCoverage | undefined) => void;
   /** Called on the `summary` frame with its missing channels (empty if absent). */
   onSummary?: (missingChannels: number[]) => void;
   /**
@@ -133,12 +161,47 @@ type SummaryFrame = {
   missingChannels?: number[];
 };
 
-/** Body of a `meta` frame: suggested file name and MIME type. */
+/**
+ * Body of a `meta` frame: suggested file name and MIME type, and from newer
+ * exporters a size estimate and how far the archive reaches.
+ */
 type MetaFrame = {
   type: "meta";
   fileName?: string;
   contentType?: string;
+  estimatedRows?: number;
+  estimatedBytes?: number;
+  coverageComplete?: boolean;
+  coveredUntil?: string | null;
+  archiveFlush?: string;
 };
+
+/**
+ * Reads the size estimate of a `meta` frame.
+ *
+ * @param meta - Parsed frame, or `null` if none arrived.
+ * @returns The estimate in bytes, or `undefined` when it is missing or not a
+ *   positive number.
+ */
+function metaEstimate(meta: MetaFrame | null): number | undefined {
+  const value = meta?.estimatedBytes;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Reads the archive coverage of a `meta` frame.
+ *
+ * @param meta - Parsed frame, or `null` if none arrived.
+ * @returns The coverage, or `undefined` when the exporter sent none.
+ */
+function metaCoverage(meta: MetaFrame | null): ExportCoverage | undefined {
+  if (typeof meta?.coverageComplete !== "boolean") return undefined;
+  return {
+    complete: meta.coverageComplete,
+    coveredUntil: typeof meta.coveredUntil === "string" ? meta.coveredUntil : null,
+    ...(typeof meta.archiveFlush === "string" ? { archiveFlush: meta.archiveFlush } : {}),
+  };
+}
 
 /** Body of an `error` frame: the exporter's error message. */
 type ErrorFrame = {
@@ -221,7 +284,8 @@ function isErrorFrame(frame: Frame): frame is ErrorFrame {
  *    without the header counts as a `chunk`. Each chunk is copied and stored (or
  *    passed to `options.onChunk`, which is awaited), and then acknowledged by
  *    publishing an empty message to the ack inbox. `meta` and `summary` frames are
- *    parsed as JSON and kept. Frames with another name, or whose `type` field does
+ *    parsed as JSON and kept; the `meta` frame's size estimate and archive coverage
+ *    go to `options.onMeta` and into the result. Frames with another name, or whose `type` field does
  *    not match the header, are ignored.
  * 4. On the `complete` frame, joins the stored parts into one Blob (an empty one when
  *    `options.onChunk` took the chunks) and resolves.
@@ -410,6 +474,7 @@ export async function downloadExportViaNats(
 
       if (frame === "meta" && isMetaFrame(parsed)) {
         meta = parsed;
+        options.onMeta?.(metaEstimate(meta), metaCoverage(meta));
         continue;
       }
 
@@ -435,6 +500,8 @@ export async function downloadExportViaNats(
           fileName,
           size: summary?.bytesSent ?? totalBytes,
           missingChannels: summary?.missingChannels ?? [],
+          coverage: metaCoverage(meta),
+          estimatedBytes: metaEstimate(meta),
         };
       }
     }

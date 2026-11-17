@@ -19,6 +19,7 @@ wildcard. For site `i69`, box `i69-mu1` and LabJack `i69-lj2`:
 | `avenars.i69.i69-mu1.i69-lj2.view.ch11` | streamer to live plots | A [decimated copy](#view-subjects) of channel 11, only when the scan rate is above 2000 Hz. Not archived |
 | `avenars.i69.i69-mu1.i69-lj2.export.request` | client to exporter | [Export requests](export-protocol.md) |
 | a client inbox, e.g. `_INBOX.…` | exporter to client | Export replies |
+| `avenars.i69.i69-mu1.i69-lj2.archive.flush` | exporter to archiver | [Flush requests](#archive-flush): close the open files before an export of recent data. Core NATS request/reply, not captured by JetStream |
 
 Channel numbers are zero-padded to two digits: channel 3 is `ch03`.
 
@@ -90,3 +91,50 @@ subscriptions work at any level: `avenars.i69.>` is a whole site,
 `avenars.i69.i69-mu1.>` one box. It also lets central NATS route an export
 request to exactly one edge node without any lookup, because only that node's
 exporter subscribes to its request subject.
+
+## Archive flush
+
+The archiver writes the newest samples of each channel into an open file until
+its window ends, and exports read only closed files. So before an export whose
+end is newer than the closed files, the exporter sends a request on
+`<root>.<site>.<box>.<source>.archive.flush` (the export subject with
+`export.request` replaced by `archive.flush`; the archiver builds it from its
+configuration, the exporter from its environment) and waits up to 10 s
+(`EXPORT_FLUSH_TIMEOUT_SECS`) for the reply:
+
+```json
+{"asset": 1001, "channels": [8, 9], "untilNs": 1790000000000000000}
+```
+
+`channels` empty or missing means every configured channel; `untilNs` is the
+time the export needs data up to (the range's end, or now if earlier). The
+archiver closes each channel's open file exactly as a rotation does (footer,
+fsync, rename to `part-NNNN.parquet`, ack), then replies:
+
+```json
+{"asset": 1001, "coveredUntilNs": 1790000000123000000,
+ "coveredUntil": "2026-09-21T14:13:20.123+00:00",
+ "channels": [{"channel": 8, "coveredUntilNs": 1790000000123000000, "outcome": "closed"},
+              {"channel": 9, "coveredUntilNs": 1790000000098000000, "outcome": "young-file"}]}
+```
+
+`coveredUntilNs` is the newest sample time actually written to a closed file,
+not the request time. `outcome` is `closed`, `young-file`, `no-open-file`,
+`close-failed`, `no-writer` or `timeout`; a refused request (another asset,
+bad JSON) has an `error` field instead. Rules:
+
+- A writer first waits up to 5 s for a sample at or after `untilNs`, so
+  samples still on their way through JetStream are included. It does not wait
+  when no data has arrived for 60 s.
+- An open file younger than 5 s is left open (`young-file`), so repeated
+  exports cannot cut the archive into tiny files; the reply then reports the
+  files closed before it.
+- The next sample opens the next part of the same window, which closes at the
+  window's end as usual. The rotation schedule is unchanged.
+- Each writer has 8 s to answer; the exporter waits 10 s. On no responder or
+  timeout the export goes ahead with what is on disk and says so.
+
+Only the exporter sends this request, so the browser needs no permission on
+it. The box's service user needs publish on `*.archive.flush` and `_INBOX.>`,
+and subscribe on both.
+

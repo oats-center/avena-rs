@@ -4,7 +4,7 @@
  *
  * @module
  */
-import type { ExportRequestPayload } from '../exporter';
+import type { ExportCoverage, ExportRequestPayload } from '../exporter';
 import { normalizeChannelFilters, type ChannelFilterMap } from '../filter-settings';
 
 /** Two-digit zero padding. */
@@ -46,26 +46,43 @@ export function shortTimeZone(date: Date = new Date()): string {
 }
 
 /**
- * Tells when the newest data of an export range can be exported.
+ * Share of an export received so far, for a progress bar.
  *
- * The archive is written in files of `rotateSecs`, starting at multiples of it since
- * the Unix epoch, and a file can be exported only once it is closed. So data up to
- * `endMs` (or up to now, for an end in the future) appears when the file it is in
- * closes.
+ * Uses the exporter's size estimate from the `meta` frame. The estimate can be off
+ * either way, so the share stops at 99% until the export completes.
  *
- * @param endMs - End of the chosen range, Unix ms.
- * @param nowMs - Current time, Unix ms.
- * @param rotateSecs - The config's `rotate_secs`.
- * @returns The local time `HH:MM` (with seconds when files do not end on a minute)
- *   at which the range is complete, or `null` when it already is.
+ * @param received - CSV bytes received so far.
+ * @param estimated - Estimated CSV size in bytes; `undefined` from exporters that
+ *   send none.
+ * @returns A share from 0 to 0.99, or `null` when there is no usable estimate and
+ *   the bar should be indeterminate.
  */
-export function recentDataReadyAt(endMs: number, nowMs: number, rotateSecs: number): string | null {
-    const rotateMs = Math.max(1, rotateSecs) * 1000;
-    const closes = (Math.floor(Math.min(endMs, nowMs) / rotateMs) + 1) * rotateMs;
-    if (!Number.isFinite(closes) || closes <= nowMs) return null;
-    const date = new Date(closes);
-    const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-    return date.getSeconds() === 0 ? time : `${time}:${pad(date.getSeconds())}`;
+export function exportProgress(received: number, estimated: number | undefined): number | null {
+    if (estimated === undefined || !Number.isFinite(estimated) || estimated <= 0) return null;
+    return Math.min(Math.max(received / estimated, 0), 0.99);
+}
+
+/**
+ * Note shown when the archive did not hold the whole range when it was exported.
+ *
+ * The exporter has the archiver close its open file before reading, so this only
+ * shows when that did not work (the archiver did not answer) or when no data exists
+ * after some time (the streamer stopped).
+ *
+ * @param coverage - Coverage from the export result; `undefined` from older exporters.
+ * @returns The note, or `""` when the export reached the end of its range or the
+ *   exporter does not say.
+ */
+export function coverageNote(coverage: ExportCoverage | undefined): string {
+    if (!coverage || coverage.complete) return '';
+    const until = coverage.coveredUntil ? new Date(coverage.coveredUntil) : null;
+    const reason =
+        coverage.archiveFlush === 'no-archiver' || coverage.archiveFlush === 'timeout' || coverage.archiveFlush === 'failed'
+            ? ' (the archiver did not answer; try again shortly)'
+            : '';
+    if (!until || isNaN(until.getTime())) return `No archived data up to the end of the range${reason}.`;
+    const time = `${pad(until.getHours())}:${pad(until.getMinutes())}:${pad(until.getSeconds())}`;
+    return `Archived data ends at ${time}${reason}.`;
 }
 
 /**

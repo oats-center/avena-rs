@@ -377,6 +377,48 @@ pub fn archive_export_request_subject(
     format!("{root}.{site}.{box_id}.{source_id}.export.request")
 }
 
+/// Builds the NATS subject on which the archiver accepts flush requests.
+///
+/// `<root>.<site>.<box>.<source>.archive.flush`, with the same tokens and fallbacks as
+/// [`archive_export_request_subject`], so the exporter (which builds the export subject
+/// from its environment) and the archiver (which builds this one from the source's
+/// config) meet on one subject whenever they serve the same source. The exporter sends
+/// a request here before an export whose end is newer than the closed files on disk;
+/// the archiver closes its open files early and replies with the time up to which data
+/// is now on disk. Only the exporter sends it, so the browser needs no permission on it.
+///
+/// The arguments are those of [`archive_export_request_subject`].
+///
+/// # Examples
+///
+/// ```text
+/// ("avenars", None, Some("i69"), Some("i69-mu1"), None, Some("labjack"), Some("i69-lj2"))
+///     -> "avenars.i69.i69-mu1.i69-lj2.archive.flush"
+/// ```
+pub fn archive_flush_subject(
+    nats_subject: &str,
+    asset: Option<u32>,
+    site_id: Option<&str>,
+    box_id: Option<&str>,
+    labjack_name: Option<&str>,
+    source_type: Option<&str>,
+    source_id: Option<&str>,
+) -> String {
+    let export = archive_export_request_subject(
+        nats_subject,
+        asset,
+        site_id,
+        box_id,
+        labjack_name,
+        source_type,
+        source_id,
+    );
+    let prefix = export
+        .strip_suffix(".export.request")
+        .unwrap_or(export.as_str());
+    format!("{prefix}.archive.flush")
+}
+
 /// Checks whether an existing stream subject is compatible with a desired one.
 ///
 /// An exact match is compatible. When the desired subject is a legacy wildcard
@@ -656,5 +698,46 @@ mod tests {
             ),
             "avenars.i69.i69-mu1.unknown-source.export.request"
         );
+    }
+
+    /// The flush subject sits next to the export subject, with the same tokens, and
+    /// the archiver (config fields) and exporter (environment) build the same one.
+    #[test]
+    fn flush_subject_matches_the_export_subject_tokens() {
+        assert_eq!(
+            archive_flush_subject(
+                "avenars",
+                None,
+                Some("i69"),
+                Some("i69-mu1"),
+                None,
+                Some("labjack"),
+                Some("i69-lj2")
+            ),
+            "avenars.i69.i69-mu1.i69-lj2.archive.flush"
+        );
+        // Archiver side: name and asset from the config, no source ID.
+        assert_eq!(
+            archive_flush_subject(
+                "avenars",
+                Some(42),
+                Some("I69"),
+                Some("MU1"),
+                Some("Unit A"),
+                None,
+                None
+            ),
+            "avenars.i69.mu1.unit-a.archive.flush"
+        );
+        assert_eq!(
+            archive_flush_subject("avenars", Some(42), None, None, None, None, Some("")),
+            "avenars.unknown-site.unknown-box.asset042.archive.flush"
+        );
+        // Never inside the live stream wildcard, so JetStream does not capture it.
+        let stream = live_labjack_stream_subject("avenars", 42, None, None, None, None, None);
+        assert!(!nats_subject_matches(
+            &stream,
+            &archive_flush_subject("avenars", Some(42), None, None, None, None, None)
+        ));
     }
 }

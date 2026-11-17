@@ -59,14 +59,16 @@ export function geophoneInputs(calibration: CalibrationSpec): GeophoneInputs {
  * Changes a channel's sensor type and gives it that type's starting setup.
  *
  * - `voltage`: identity (raw volts).
- * - `geophone`: {@link GEOPHONE_DEFAULTS} in mm/s, and a 1 Hz high-pass added to the
- *   channel's filters.
+ * - `geophone`: {@link GEOPHONE_DEFAULTS} in mm/s, and a 1 Hz high-pass.
  * - `strain`, `pressure`, `moisture`: `1·x + 0` in the type's first unit (µε, kPa,
  *   % VWC), to be replaced with the sensor's own numbers.
  * - `custom` and types not in `SENSOR_TYPES`: the calibration the channel has, or
  *   `1·x + 0` in volts when it has none.
  *
- * Choosing the type the channel already has changes nothing.
+ * The filters are replaced with the new type's defaults (only the geophone has any), so
+ * a filter one preset added does not stay behind on another type. Filters set by hand
+ * after the change are kept, and choosing the type the channel already has changes
+ * nothing.
  *
  * @param row - The channel.
  * @param format - New `data_formats` value.
@@ -74,11 +76,11 @@ export function geophoneInputs(calibration: CalibrationSpec): GeophoneInputs {
  */
 export function withSensorType(row: ChannelConfig, format: string): ChannelConfig {
     if (format === row.format) return row;
-    const { unit: _stale, ...rest } = row;
+    const { unit: _stale, filters: _replaced, ...rest } = row;
     const unit = findSensorType(format)?.units[0];
     if (format === "voltage") return { ...rest, format, calibration: { type: "identity", unit: RAW_UNIT } };
     if (format === "geophone") {
-        return { ...rest, format, calibration: geophoneCalibration(GEOPHONE_DEFAULTS)!, filters: { ...row.filters, highpass_hz: 1 } };
+        return { ...rest, format, calibration: geophoneCalibration(GEOPHONE_DEFAULTS)!, filters: { highpass_hz: 1 } };
     }
     if (unit) return { ...rest, format, calibration: { type: "linear", a: 1, b: 0, unit } };
     const kept: CalibrationSpec = row.calibration.type === "identity" ? { type: "linear", a: 1, b: 0, unit: RAW_UNIT } : row.calibration;
