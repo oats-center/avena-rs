@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-    BASE_SECONDS,
-    ResponseFilter,
-    correctResponse,
-    deflection,
-    responseCorrection
-} from './derive';
+import { ResponseFilter, correctResponse, responseCorrection } from './derive';
 
 /** Gain and phase of the analogue correction `C(j·2πf)`, straight from its formula. */
 function analytic(f: number, f0: number, damping: number, floorHz: number, floorDamping: number) {
@@ -124,60 +118,5 @@ describe('ResponseFilter', () => {
         filter.reset(2);
         const gain = (c.b0 + c.b1 + c.b2) / (1 + c.a1 + c.a2);
         for (let i = 0; i < 5; i++) expect(filter.process(2)).toBeCloseTo(2 * gain, 9);
-    });
-});
-
-describe('deflection', () => {
-    const fs = 1000;
-    /** One second at rest, a pulse, one second at rest. */
-    const pulse = (offset = 0) => {
-        const v = new Array<number>(2500).fill(offset);
-        // Half a sine of 0.2 s and 5 mm/s: it moves the ground 5 · 0.2 · 2/π mm, and stays there.
-        for (let i = 0; i <= 200; i++) v[1000 + i] += 5 * Math.sin((Math.PI * i) / 200);
-        return v;
-    };
-
-    it('integrates a known pulse to the known displacement, in µm', () => {
-        // A full sine returns the ground to where it was, so both ends are at rest.
-        const v = new Array<number>(2500).fill(0);
-        for (let i = 0; i <= 400; i++) v[1000 + i] = 5 * Math.sin((2 * Math.PI * i) / 400);
-        const d = deflection(v, fs)!;
-        // ∫ 5 sin(2πt/0.4) dt peaks at 5 · 0.4/π mm halfway.
-        expect(d[1200]).toBeCloseTo(((5 * 0.4) / Math.PI) * 1000, 1);
-        expect(d[0]).toBeCloseTo(0, 6);
-        expect(d[2499]).toBeCloseTo(0, 6);
-        expect(d).toHaveLength(2500);
-    });
-
-    it('removes a constant offset in the velocity', () => {
-        const v = new Array<number>(2500).fill(0);
-        for (let i = 0; i <= 400; i++) v[1000 + i] = 5 * Math.sin((2 * Math.PI * i) / 400);
-        const clean = deflection(v, fs)!;
-        const biased = deflection(v.map((x) => x + 0.25), fs)!;
-        for (const i of [0, 700, 1200, 1900, 2499]) expect(biased[i]).toBeCloseTo(clean[i], 6);
-    });
-
-    it('gives the numbers of the Python reference (numpy polyfit through both ends)', () => {
-        // A one-way pulse on a 0.1 mm/s offset; values from clean_geophones.deflection, × 1000.
-        const d = deflection(pulse(0.1), fs)!;
-        const reference: [number, number][] = [
-            [0, 55.95152713755163],
-            [700, -153.7150657530509],
-            [1100, 44.778793767356774],
-            [1200, 333.12976452659456],
-            [2499, -55.95152713755414]
-        ];
-        for (const [index, value] of reference) expect(d[index]).toBeCloseTo(value, 6);
-    });
-
-    it('needs a finite window of at least two base lengths', () => {
-        expect(deflection(new Array(799).fill(0), fs)).toBeNull();
-        expect(deflection(new Array(800).fill(0), fs)).not.toBeNull();
-        const gap = new Array<number>(2000).fill(0);
-        gap[900] = Number.NaN;
-        expect(deflection(gap, fs)).toBeNull();
-        expect(deflection([], fs)).toBeNull();
-        expect(deflection(new Array(100).fill(0), 0)).toBeNull();
-        expect(BASE_SECONDS).toBe(0.4);
     });
 });

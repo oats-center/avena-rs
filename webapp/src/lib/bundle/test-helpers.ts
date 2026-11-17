@@ -1,6 +1,6 @@
 /**
- * A synthetic export for the bundle tests: two geophones that see four decaying
- * pulses, and one voltage channel, as the exporter's CSV.
+ * A synthetic export for the bundle tests: two geophones that see four FWD-like dips
+ * of known depth, and one voltage channel, as the exporter's CSV.
  *
  * The geophone model and the expected ground velocity are computed here on their own
  * (second-order sections by the bilinear transform), not with `derive.ts`.
@@ -12,13 +12,16 @@ import { normalizeLabJackConfig, type LabJackConfig } from '../labjack-config';
 export const FS = 1000;
 export const SECONDS = 50;
 export const START_MS = Date.UTC(2026, 10, 12, 17, 27, 12);
-/** Pulse times, seconds from the start, and their peak ground velocity on G1, mm/s. */
+/** Dip onsets, seconds from the start, and their depth on G1, µm. */
 export const PULSES = [
-    { at: 5, amplitude: 4 },
-    { at: 17, amplitude: 6 },
-    { at: 29, amplitude: 5 },
-    { at: 41, amplitude: 3 }
+    { at: 5, depth: 60 },
+    { at: 17, depth: 90 },
+    { at: 29, depth: 75 },
+    { at: 41, depth: 45 }
 ];
+/** Rise time (s) and sharpness of every dip: `−depth · u^k e^{k(1−u)}`, `u = (t − onset) / rise`. */
+const RISE_S = 0.017;
+const SHARPNESS = 2.5;
 /** G2 sees the same pulses at this share of G1's size. */
 export const G2_SHARE = 0.6;
 /** mm/s per volt of a 28.4 V per m/s geophone. */
@@ -72,17 +75,22 @@ export function secondOrderHighpass(x: Float64Array, f: number, damping: number)
     return y;
 }
 
-/** True ground velocity under G1, mm/s. */
-export function groundVelocity(scale: number = 1): Float64Array {
-    const v = new Float64Array(FS * SECONDS);
+/** Ground deflection under G1 at time t (s from the start), µm, down negative. */
+function groundDeflection(t: number, scale: number): number {
+    let d = 0;
     for (const pulse of PULSES) {
-        for (let i = pulse.at * FS; i < v.length; i++) {
-            const t = i / FS - pulse.at;
-            if (t > 1) break;
-            v[i] += scale * pulse.amplitude * 1.2 * Math.sin(2 * Math.PI * 30 * t) * Math.exp(-t / 0.05);
-        }
+        const u = (t - pulse.at) / RISE_S;
+        if (u > 0 && u < 100) d -= scale * pulse.depth * Math.pow(u, SHARPNESS) * Math.exp(SHARPNESS * (1 - u));
     }
-    return v;
+    return d;
+}
+
+/** True ground velocity under G1, mm/s: the derivative of the deflection. */
+export function groundVelocity(scale: number = 1): Float64Array {
+    return Float64Array.from(
+        { length: FS * SECONDS },
+        (_, i) => ((groundDeflection((i + 0.5) / FS, scale) - groundDeflection((i - 0.5) / FS, scale)) * FS) / 1000
+    );
 }
 
 /** What the bundle should show for G1: the ground velocity as an 8 Hz geophone would see it. */
@@ -90,18 +98,12 @@ export function expectedVelocity(scale: number = 1): Float64Array {
     return secondOrderHighpass(groundVelocity(scale), 8, 0.7);
 }
 
-/** Peak absolute velocity (mm/s) and deflection (µm) of each pulse in a velocity trace. */
+/** Peak absolute velocity (mm/s) of each pulse in a velocity trace, and its true depth (µm). */
 export function pulsePeaks(velocity: Float64Array): { velocity: number; deflection: number }[] {
     return PULSES.map((pulse) => {
         let peak = 0;
-        let integral = 0;
-        let deflection = 0;
-        for (let i = pulse.at * FS - 100; i < pulse.at * FS + 1500; i++) {
-            peak = Math.max(peak, Math.abs(velocity[i]));
-            integral += ((velocity[i] + velocity[i - 1]) / 2 / FS) * 1000;
-            deflection = Math.max(deflection, Math.abs(integral));
-        }
-        return { velocity: peak, deflection };
+        for (let i = pulse.at * FS - 100; i < pulse.at * FS + 1500; i++) peak = Math.max(peak, Math.abs(velocity[i]));
+        return { velocity: peak, deflection: pulse.depth };
     });
 }
 

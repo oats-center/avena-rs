@@ -4,7 +4,8 @@
  *
  * @module
  */
-import { BASE_SECONDS, FLOOR_DAMPING } from '../derive';
+import { FLOOR_DAMPING } from '../derive';
+import { ACCEPT_RESIDUAL, JUDGE_LOWPASS_HZ, MAINS_HZ } from '../dip-fit';
 import { describeFilters } from '../filter-settings';
 import { DESPIKE_WINDOW_MS, ELEVEN_NINE_HZ, MAX_FILLED_GAP_SAMPLES, TEMPLATE_MEMORY_S, TEN_HZ } from '../filters';
 import { channelsOf, type LabJackConfig } from '../labjack-config';
@@ -137,8 +138,13 @@ export function buildCalibrationInfo(input: CalibrationInfoInput): Record<string
                 min_peak_mm_s: EVENT_MIN_PEAK_MM_S
             },
             deflection: {
-                method: 'cumulative trapezoid of velocity, least-squares straight line through both ends removed',
-                baseline_s: BASE_SECONDS,
+                method:
+                    'per pulse, a dip (pulse or Gaussian shape) passed through the geophone response, the noise filters and the response correction, ' +
+                    'fitted with offset, slope and mains hum; depth by least squares, shape by grid search and Nelder-Mead',
+                shapes: ['pulse: u^k exp(k (1 - u)), u = (t - onset) / rise', 'gauss: exp(-((t - centre) / width)^2 / 2)'],
+                judged_below_hz: JUDGE_LOWPASS_HZ,
+                mains_hz: MAINS_HZ,
+                accept_residual: ACCEPT_RESIDUAL,
                 unit: DEFLECTION_UNIT
             }
         }

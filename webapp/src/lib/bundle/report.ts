@@ -11,7 +11,7 @@
  *
  * @module
  */
-import { BASE_SECONDS } from '../derive';
+import { ACCEPT_RESIDUAL } from '../dip-fit';
 import { DEFLECTION_UNIT } from '../plot/quantity';
 import { channelName } from '../plot/units';
 import { RAW_UNIT } from '../calibration';
@@ -236,7 +236,9 @@ export function buildReportPayload(processed: Processed, meta: ReportMeta): Repo
     const floors = [...new Set(channels.map(correctedDownTo).filter((floor): floor is number => floor !== null))];
     if (floors.length > 0) notes.push(`Velocity response-corrected down to ${floors.join(' / ')} Hz`);
     if (reportEvents.some((event) => event.peaks.some((peak) => peak.d !== null))) {
-        notes.push(`Deflection: integral of velocity, straight-line baseline through the first and last ${BASE_SECONDS} s`);
+        notes.push(
+            `Deflection: a dip fitted through the geophone's response to each pulse; shown only where the fit explains the pulse (residual ≤ ${ACCEPT_RESIDUAL})`
+        );
     }
     if (!processed.rate.agrees && processed.rate.measuredHz !== null) {
         notes.push(`Configured rate ${processed.rate.configHz} Hz, measured ${round(processed.rate.measuredHz)} Hz`);

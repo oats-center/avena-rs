@@ -148,7 +148,7 @@ describe('BundleBuilder, end to end', () => {
         expect(info.channels[2]).toMatchObject({ name: 'Supply', sensor_type: 'voltage', unit: 'V', response_correction: null, calibration: { type: 'identity' } });
         expect(info.events).toHaveLength(4);
         expect(info.processing.events).toMatchObject({ loud_factor: 5, min_channels: 3, join_s: 8, window_before_s: 0.5, window_after_s: 1.5 });
-        expect(info.processing.deflection.baseline_s).toBe(0.4);
+        expect(info.processing.deflection).toMatchObject({ accept_residual: 0.7, judged_below_hz: 50, mains_hz: 60, unit: 'µm' });
 
         // report.html: self-contained, and its data agrees with the truth.
         const html = file('report.html');

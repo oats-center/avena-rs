@@ -28,12 +28,12 @@
     import { viewRateHz } from "$lib/view-stream";
     import {
         DEFLECTION_UNIT,
-        captureDeflection,
+        captureDipFit,
         deflectionAvailable,
-        deflectionTrace,
-        peakOf
+        deflectionTrace
     } from "$lib/plot/quantity";
     import { formatClock, valueStats, type PlotAxis, type PlotSeries } from "$lib/plot/render";
+    import type { DipFitResult } from "$lib/dip-fit";
     import { scopeStatusText } from "$lib/plot/scope.svelte";
     import { plotChannels, type PlotChannel } from "$lib/plot/units";
     import { decodePlotState, encodePlotState, type PlotUrlState } from "$lib/plot/url-state";
@@ -158,23 +158,44 @@
     /** Whether geophone channels are drawn as deflection where the capture allows it. */
     const deflectionChosen = $derived(scope?.quantity === "deflection" && (canDeflect || viewing));
     /**
-     * Deflection in µm of every geophone channel of a complete capture, for the tiles
-     * and the plot. Worked out once per capture, not per frame.
+     * Fitted deflection of every geophone channel of a complete capture where a dip
+     * fits, for the tiles and the plot. Worked out once per capture, one channel per
+     * task so the page stays responsive (a fit takes up to a few hundred ms).
      */
-    const deflections = $derived.by(() => {
-        const result = new Map<number, Float64Array>();
-        if (!frame || !complete) return result;
-        for (const channel of onScreen) {
-            const values = channel.geophone ? captureDeflection(frame.data.get(channel.channel) ?? []) : null;
-            if (values) result.set(channel.channel, values);
-        }
-        return result;
+    let deflections = $state.raw(new Map<number, DipFitResult>());
+    /** What the fits depend on: the capture and the geophone channels on screen. */
+    const fitKey = $derived(
+        frame && complete ? onScreen.filter((channel) => channel.geophone).map((channel) => channel.channel).join(",") : null
+    );
+    $effect(() => {
+        const key = fitKey;
+        const capture = frame;
+        deflections = new Map();
+        if (key === null || !capture) return;
+        const jobs = untrack(() => onScreen.filter((channel) => channel.geophone));
+        const result = new Map<number, DipFitResult>();
+        let timer = 0;
+        const next = (index: number) => {
+            const job = jobs[index];
+            if (!job) return;
+            const { filter, correction } = job.view;
+            const fit = correction
+                ? captureDipFit(capture.data.get(job.channel) ?? [], correction, filter?.showFiltered ? filter.plan : null)
+                : null;
+            if (fit) {
+                result.set(job.channel, fit);
+                deflections = new Map(result);
+            }
+            timer = window.setTimeout(() => next(index + 1), 0);
+        };
+        timer = window.setTimeout(() => next(0), 0);
+        return () => window.clearTimeout(timer);
     });
     /** The deflection traces the plot draws instead of velocity, by channel. */
     const deflectionTraces = $derived.by(() => {
         const result = new Map<number, PlotSeries["data"]>();
         if (!frame || !deflectionChosen) return result;
-        for (const [channel, values] of deflections) result.set(channel, deflectionTrace(frame.data.get(channel) ?? [], values));
+        for (const [channel, fit] of deflections) result.set(channel, deflectionTrace(frame.data.get(channel) ?? [], fit.curve));
         return result;
     });
     /** Time axis of the plot: the capture while there is one, else the live window. */
@@ -217,8 +238,7 @@
                 : peaks
                     ? stats.peak.toFixed(3)
                     : `${stats.min.toFixed(3)} / ${stats.max.toFixed(3)}`;
-            const deflected = deflections.get(trace.channel);
-            const peak = deflected ? peakOf(deflected) : null;
+            const peak = deflections.get(trace.channel)?.peak ?? null;
             const deflection = peak === null ? null : peak >= 100 ? peak.toFixed(0) : peak >= 1 ? peak.toPrecision(3) : peak.toFixed(3);
             return { ...trace, text, peaks, deflection };
         })
@@ -617,11 +637,13 @@ and position are also lines on the plot whose tags can be dragged. The last 20
 captures stay in memory as chips under the plot; clicking one shows it while the
 acquisition carries on, and Live returns.
 
-Geophones (`$lib/plot/quantity`, `$lib/derive`): a geophone channel's velocity is
-response-corrected as it arrives. While one is shown, a Velocity / Deflection switch
-chooses what its trace is; deflection is integrated from a complete capture, so it
-needs Normal or Single and a window of 1 s or more. Its tile shows peak velocity and,
-for a complete capture, peak deflection.
+Geophones (`$lib/plot/quantity`, `$lib/derive`, `$lib/dip-fit`): a geophone channel's
+velocity is response-corrected as it arrives. While one is shown, a Velocity /
+Deflection switch chooses what its trace is. Deflection comes from fitting a dip
+through the geophone's response to each pulse of a complete capture, so it needs Normal
+or Single and a window of 0.5 s or more; a channel where no dip fits keeps its velocity
+trace and has no deflection. Its tile shows peak velocity and, where a dip fits, the
+largest fitted depth.
 
 Keyboard: R, N, S choose the mode, A arms in Single, C toggles the cursors, 1 to 9
 tick or untick a channel, Escape closes the Y scale popover.

@@ -1,7 +1,7 @@
 /**
  * Turns the raw volts of an export into what the download bundle holds: per channel
  * the calibrated, filtered value (for a geophone the response-corrected velocity),
- * the events, and each event's deflection.
+ * the events, and each event's deflection (dips fitted through the geophone's response).
  *
  * Per channel, in the order the live plot path uses:
  *
@@ -31,10 +31,10 @@
  * @module
  */
 import { applyCalibration } from '../calibration';
-import { deflection } from '../derive';
+import { fitDips } from '../dip-fit';
 import { LinearFilterChain, MAX_FILLED_GAP_SAMPLES, planFilters, RawFilterChain, type FilterPlan } from '../filters';
 import type { ChannelConfig } from '../labjack-config';
-import { correctionFloorHz, correctionRuns, geophoneResponse, LiveResponseCorrection, peakOf } from '../plot/quantity';
+import { correctionFloorHz, correctionRuns, dipChain, geophoneResponse, LiveResponseCorrection, peakOf } from '../plot/quantity';
 import type { DataPoint } from '../plot/stream';
 import type { ChannelSamples } from './csv-reader';
 
@@ -106,7 +106,7 @@ export interface EventChannel {
     hi: number;
     /** Largest absolute value in the window; `null` without a finite sample. */
     peak: number | null;
-    /** Deflection, µm, one value per sample of the window; `null` unless a geophone with a gap-free window. */
+    /** Fitted deflection, µm, one value per sample of the window; `null` unless a geophone with a gap-free window where a dip fits. */
     deflection: Float64Array | null;
     /** Largest absolute deflection, µm; `null` without deflection. */
     peakDeflection: number | null;
@@ -388,8 +388,30 @@ function lowerBound(times: Float64Array, time: number): number {
     return lo;
 }
 
+/** Extra stretch on each side of an event window that its dips are fitted over, seconds. */
+export const FIT_MARGIN_SECONDS = 1;
+
 /**
- * Cuts each event's window out of every channel and integrates the geophones.
+ * Fits the dips of one geophone over an event window (see `../dip-fit.ts`), with
+ * {@link FIT_MARGIN_SECONDS} more on each side where the channel has it without a gap,
+ * so a dip near the window's edge has room to be fitted.
+ *
+ * @returns Deflection, µm, one value per sample of the window; `null` when no dip fits.
+ */
+function eventDeflection(channel: ProcessedChannel, lo: number, hi: number, fs: number): Float64Array | null {
+    const extra = Math.round(FIT_MARGIN_SECONDS * fs);
+    let from = Math.max(0, lo - extra);
+    let to = Math.min(channel.values.length, hi + extra);
+    for (const gap of channel.gaps) {
+        if (gap > from && gap <= lo) from = gap;
+        if (gap >= hi && gap < to) to = gap;
+    }
+    const fit = fitDips(channel.values.subarray(from, to), dipChain(channel.geophone!, fs, channel.plan));
+    return fit ? fit.curve.slice(lo - from, hi - from) : null;
+}
+
+/**
+ * Cuts each event's window out of every channel and fits the geophones' dips.
  *
  * @param channels - Processed channels.
  * @param stretches - From {@link detectEvents}.
@@ -412,10 +434,9 @@ export function buildEvents(channels: ProcessedChannel[], stretches: [number, nu
             let finite = false;
             for (let i = 0; i < window.length && !finite; i++) finite = Number.isFinite(window[i]);
             const gapFree = !channel.gaps.some((gap) => gap > lo && gap < hi);
-            // `deflection` is null for a window with a missing sample or too short for its baseline.
-            const curve = channel.geophone && gapFree ? deflection(window, fs) : null;
+            const curve = channel.geophone && gapFree ? eventDeflection(channel, lo, hi, fs) : null;
             const peak = finite ? peakOf(window) : null;
-            if (curve && peak !== null) peaks.push(peak);
+            if (channel.geophone && gapFree && peak !== null) peaks.push(peak);
             parts.push({
                 channel: channel.row.channel,
                 lo,

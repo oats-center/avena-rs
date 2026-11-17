@@ -2,25 +2,18 @@
  * What a geophone channel shows on the live plot page: velocity with the response
  * correction applied as the samples arrive, or the deflection of a capture.
  *
- * The maths is in `../derive.ts`. This module decides which channels it applies to,
- * runs the correction in the live path ({@link LiveResponseCorrection}, called by
- * `drainChannelQueue` after the noise filters) and turns a capture's samples into a
- * deflection trace.
+ * The maths is in `../derive.ts` (correction) and `../dip-fit.ts` (deflection). This
+ * module decides which channels it applies to, runs the correction in the live path
+ * ({@link LiveResponseCorrection}, called by `drainChannelQueue` after the noise
+ * filters) and fits a capture's dips ({@link captureDipFit}). A geophone has
+ * deflection only where a dip fits.
  *
  * @module
  */
 import type { CalibrationSpec } from '../calibration';
-import {
-    BASE_SECONDS,
-    DEFAULT_DAMPING,
-    DEFAULT_F0_HZ,
-    FLOOR_DAMPING,
-    FLOOR_HZ,
-    ResponseFilter,
-    deflection,
-    responseCorrection
-} from '../derive';
-import { MAX_FILLED_GAP_SAMPLES } from '../filters';
+import { DEFAULT_DAMPING, DEFAULT_F0_HZ, FLOOR_DAMPING, FLOOR_HZ, ResponseFilter, responseCorrection } from '../derive';
+import { fitDips, type DipChain, type DipFitResult } from '../dip-fit';
+import { MAX_FILLED_GAP_SAMPLES, type FilterPlan } from '../filters';
 import type { DataPoint } from './stream';
 
 /** What the plot draws for geophone channels. */
@@ -47,15 +40,18 @@ export function geophoneResponse(row: { format: string; calibration: Calibration
     return f0 > 0 && damping > 0 ? { f0, damping } : null;
 }
 
+/** Shortest capture whose dips are fitted, seconds. */
+export const MIN_DEFLECTION_WINDOW_S = 0.5;
+
 /**
  * Tells whether deflection can be shown: in a trigger mode, where there is a capture
- * to integrate, with a window long enough for the baseline at both ends.
+ * to fit, with a window long enough to hold a dip.
  *
  * @param triggerMode - Normal or Single.
  * @param windowSec - Time window, seconds.
  */
 export function deflectionAvailable(triggerMode: boolean, windowSec: number): boolean {
-    return triggerMode && windowSec >= 2 * BASE_SECONDS;
+    return triggerMode && windowSec >= MIN_DEFLECTION_WINDOW_S;
 }
 
 /**
@@ -162,28 +158,54 @@ export class LiveResponseCorrection {
 }
 
 /**
- * Integrates the samples of one capture to deflection (see `deflection` in
- * `../derive.ts`). The sample rate is taken from the samples' own times.
+ * What a geophone's values went through, for fitting its dips.
  *
- * @param points - Velocity in mm/s over the capture window, sorted by time.
- * @returns Deflection in µm, one value per point; `null` when the window holds a gap
- *   or a missing sample, or is too short for the baseline.
+ * @param response - Natural frequency and damping (from {@link geophoneResponse}).
+ * @param fs - Sample rate of the values, Hz.
+ * @param plan - The noise filters that ran on the values, or `null`.
+ * @returns The chain: the response correction where it runs at this rate, and the
+ *   plan's high- and low-pass.
  */
-export function captureDeflection(points: DataPoint[]): Float64Array | null {
+export function dipChain(response: { f0: number; damping: number }, fs: number, plan: FilterPlan | null): DipChain {
+    return {
+        fs,
+        f0: response.f0,
+        damping: response.damping,
+        correctionFloorHz: correctionRuns(fs, response.f0) ? correctionFloorHz(response.f0) : null,
+        highpassHz: plan?.highpassHz ?? 0,
+        lowpassHz: plan?.lowpassHz ?? 0
+    };
+}
+
+/**
+ * Fits the dips of one geophone capture (see `../dip-fit.ts`). The sample rate is taken
+ * from the samples' own times.
+ *
+ * @param points - Velocity in mm/s over the capture window, sorted by time, as shown.
+ * @param response - The geophone's natural frequency and damping.
+ * @param plan - The noise filters applied to the shown values, or `null`.
+ * @returns The fitted deflection, or `null` when the window holds a gap or a missing
+ *   sample, or no pulse in it fits a dip.
+ */
+export function captureDipFit(
+    points: DataPoint[],
+    response: { f0: number; damping: number },
+    plan: FilterPlan | null
+): DipFitResult | null {
     const count = points.length;
     if (count < 2) return null;
     const spanMs = points[count - 1].timestamp - points[0].timestamp;
     if (!(spanMs > 0)) return null;
     const velocity = new Float64Array(count);
     for (let i = 0; i < count; i++) velocity[i] = points[i].value;
-    return deflection(velocity, ((count - 1) * 1000) / spanMs);
+    return fitDips(velocity, dipChain(response, ((count - 1) * 1000) / spanMs, plan));
 }
 
 /**
  * Pairs deflection values with the times of the samples they came from.
  *
  * @param points - The capture's samples.
- * @param values - From {@link captureDeflection} for the same samples.
+ * @param values - The `curve` of {@link captureDipFit} for the same samples.
  * @returns A trace for the plot.
  */
 export function deflectionTrace(points: DataPoint[], values: Float64Array): DataPoint[] {

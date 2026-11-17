@@ -3,11 +3,14 @@ import { normalizeCalibration } from '../calibration';
 import { FLOOR_HZ, ResponseFilter, correctResponse, responseCorrection } from '../derive';
 import type { ChannelFilterSettings } from '../filter-settings';
 import { FlatBufferParser } from '../flatbuffer-parser';
+import type { FilterPlan } from '../filters';
+import { gauss, shown } from '../dip-fit-test-signal';
 import { LiveChannelFilter } from './live-filter';
 import {
     LiveResponseCorrection,
-    captureDeflection,
+    captureDipFit,
     deflectionAvailable,
+    dipChain,
     deflectionTrace,
     geophoneResponse,
     peakOf
@@ -162,25 +165,33 @@ describe('LiveResponseCorrection', () => {
 
 describe('capture deflection', () => {
     const fs = 1000;
-    const capture = (values: number[]): DataPoint[] => values.map((value, i) => ({ timestamp: 5000 + (i * 1000) / fs, value }));
-    const velocity = new Array<number>(2001).fill(0);
-    for (let i = 0; i <= 400; i++) velocity[800 + i] = 5 * Math.sin((2 * Math.PI * i) / 400);
+    const capture = (values: ArrayLike<number>): DataPoint[] => Array.from(values, (value, i) => ({ timestamp: 5000 + (i * 1000) / fs, value }));
+    const response = { f0: 10, damping: 0.7 };
+    const velocity = shown(gauss(200, 2, 0.065), fs, 4, { offset: 0.1, hum: 0.02, noise: 0.01 });
 
-    it('integrates a capture at the rate of its own sample times', () => {
+    it('fits the dip of a capture at the rate of its own sample times', () => {
         const points = capture(velocity);
-        const values = captureDeflection(points)!;
-        expect(values).toHaveLength(2001);
-        expect(peakOf(values)).toBeCloseTo(((5 * 0.4) / Math.PI) * 1000, 1);
-        const trace = deflectionTrace(points, values);
-        expect(trace[1000]).toEqual({ timestamp: 6000, value: values[1000] });
-        expect(trace).toHaveLength(2001);
+        const fit = captureDipFit(points, response, null)!;
+        expect(fit.curve).toHaveLength(points.length);
+        expect(Math.abs(fit.peak / 200 - 1)).toBeLessThan(0.05);
+        const trace = deflectionTrace(points, fit.curve);
+        expect(trace[2000]).toEqual({ timestamp: 7000, value: fit.curve[2000] });
+        expect(trace).toHaveLength(points.length);
     });
 
-    it('is null for a capture with a gap, a missing sample or too few samples', () => {
-        expect(captureDeflection(capture(velocity.map((v, i) => (i === 300 ? Number.NaN : v))))).toBeNull();
-        expect(captureDeflection(capture(velocity.slice(0, 500)))).toBeNull();
-        expect(captureDeflection([])).toBeNull();
-        expect(captureDeflection(capture([1]))).toBeNull();
+    it('is null for a capture with a missing sample, too few samples or no dip', () => {
+        expect(captureDipFit(capture(velocity.map((v, i) => (i === 300 ? Number.NaN : v))), response, null)).toBeNull();
+        expect(captureDipFit([], response, null)).toBeNull();
+        expect(captureDipFit(capture([1]), response, null)).toBeNull();
+        expect(captureDipFit(capture(shown(() => 0, fs, 4)), response, null)).toBeNull();
+    });
+
+    it('describes what the values went through', () => {
+        const plan = { highpassHz: 1, lowpassHz: 100 } as FilterPlan;
+        expect(dipChain(response, 1000, plan)).toEqual({ fs: 1000, f0: 10, damping: 0.7, correctionFloorHz: FLOOR_HZ, highpassHz: 1, lowpassHz: 100 });
+        // Below four times the corners the correction does not run.
+        expect(dipChain(response, 30, null)).toEqual({ fs: 30, f0: 10, damping: 0.7, correctionFloorHz: null, highpassHz: 0, lowpassHz: 0 });
+        expect(dipChain({ f0: 4.5, damping: 0.56 }, 1000, null).correctionFloorHz).toBe(4.5);
     });
 
     it('finds the peak of any list', () => {

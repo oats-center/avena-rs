@@ -1,6 +1,6 @@
 /**
- * Quantities derived from a geophone's velocity signal: the response correction that
- * flattens its low-frequency roll-off, and the deflection (displacement) of a window.
+ * The response correction that flattens a geophone's low-frequency roll-off. Deflection
+ * is fitted in `dip-fit.ts`.
  *
  * A geophone measures ground velocity only above its natural frequency `f0`. Its
  * response is `H(s) = s² / (s² + 2ζω0 s + ω0²)` with `ω0 = 2π f0`. Multiplying by
@@ -11,8 +11,8 @@
  * velocity down to `floorHz`. The gain below `floorHz` is `(f0 / floorHz)²`, for noise
  * as much as for ground motion, so the floor is not set far below `f0`.
  *
- * A port of `response_correction` and `deflection` in the accepted Python cleaning
- * script (`clean_geophones.py`), with the same constants. Pure: no Svelte, no I/O.
+ * A port of `response_correction` in the accepted Python cleaning script
+ * (`clean_geophones.py`), with the same constants. Pure: no Svelte, no I/O.
  *
  * @module
  */
@@ -25,8 +25,6 @@ export const DEFAULT_DAMPING = 0.7;
 export const FLOOR_HZ = 8;
 /** Damping ratio of the corrected response. */
 export const FLOOR_DAMPING = 0.7;
-/** Quiet stretch at each end of a window that the deflection baseline is fitted to, seconds. */
-export const BASE_SECONDS = 0.4;
 
 /** Coefficients of one biquad, normalised so that `a0 = 1`. */
 export interface ResponseCoefficients {
@@ -127,56 +125,4 @@ export function correctResponse(values: ArrayLike<number>, c: ResponseCoefficien
     const out = new Float64Array(values.length);
     for (let i = 0; i < values.length; i++) out[i] = filter.process(values[i]);
     return out;
-}
-
-/**
- * Integrates the velocity of one window to deflection.
- *
- * The running integral (cumulative trapezoid) drifts, because any small offset in the
- * velocity integrates to a ramp. The ground is taken to be at rest at both ends of the
- * window, so the straight line fitted (least squares) through the first and last
- * `baseSeconds` of the integral is removed.
- *
- * @param velocity - Velocity in mm/s over one window, evenly sampled.
- * @param fs - Sample rate, Hz.
- * @param baseSeconds - Length of the quiet stretch at each end, seconds.
- * @returns Deflection in µm, one value per sample; `null` when a sample is not finite
- *   or the window is shorter than `2 · baseSeconds`.
- */
-export function deflection(
-    velocity: ArrayLike<number>,
-    fs: number,
-    baseSeconds: number = BASE_SECONDS
-): Float64Array | null {
-    const count = velocity.length;
-    // The small term keeps e.g. 0.4 × 2000 = 800.0000000000001 or 799.99… at 800.
-    const base = Math.floor(baseSeconds * fs + 1e-9);
-    if (!(fs > 0) || base < 1 || count < 2 * base) return null;
-    for (let i = 0; i < count; i++) if (!Number.isFinite(velocity[i])) return null;
-
-    const integral = new Float64Array(count);
-    const half = 1 / (2 * fs);
-    for (let i = 1; i < count; i++) integral[i] = integral[i - 1] + (velocity[i] + velocity[i - 1]) * half;
-
-    // Least-squares line through the two ends, against the sample index.
-    let sumX = 0;
-    let sumY = 0;
-    let sumXX = 0;
-    let sumXY = 0;
-    const add = (i: number) => {
-        sumX += i;
-        sumY += integral[i];
-        sumXX += i * i;
-        sumXY += i * integral[i];
-    };
-    for (let i = 0; i < base; i++) add(i);
-    for (let i = count - base; i < count; i++) add(i);
-    const n = 2 * base;
-    const spread = n * sumXX - sumX * sumX;
-    const slope = spread > 0 ? (n * sumXY - sumX * sumY) / spread : 0;
-    const offset = (sumY - slope * sumX) / n;
-
-    // mm → µm.
-    for (let i = 0; i < count; i++) integral[i] = (integral[i] - (slope * i + offset)) * 1000;
-    return integral;
 }
