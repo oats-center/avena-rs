@@ -185,10 +185,13 @@
         }
     }
 
-    /** Ends the session (login data and shared connection) and does a full page load of `/`. */
+    /**
+     * Ends the session (login data and shared connection) and does a full page load of
+     * `/?manual`, so the login page waits instead of using a built-in login again.
+     */
     function logout() {
         clearSession();
-        window.location.href = "/";
+        window.location.href = "/?manual";
     }
 </script>
 

@@ -18,6 +18,8 @@
     let loading = $state(false);
     /** Error shown under the Connect button. Empty hides it. */
     let alert = $state("");
+    /** Built-in login from the server (`/login-creds`), used when no file is chosen. */
+    let builtInCreds = $state("");
     /** The credentials file input, read again at submit time. */
     let credentialsInput = $state<HTMLInputElement | null>(null);
     /** True while a connection attempt is running, so a second submit is ignored. */
@@ -25,11 +27,27 @@
 
     // A tab that is already logged in goes on to the device list. Otherwise start from
     // the last server; a file picked before hydration fired no `change`, so show it.
+    // When the server has a built-in login, connect with it at once, unless the URL
+    // has `?manual` (set by logout) or the user already picked a file.
     onMount(() => {
         if (readSession()) return void openDevices();
         serverName = localStorage.getItem(SERVER_ITEM) ?? serverName;
         credentialsFile = credentialsInput?.files?.[0] ?? credentialsFile;
+        void loadBuiltInCreds().then(() => {
+            const manual = new URLSearchParams(window.location.search).has("manual");
+            if (builtInCreds && !manual && !credentialsFile) void connectToNats();
+        });
     });
+
+    /** Fetches the server's built-in login into `builtInCreds`; leaves it empty if there is none. */
+    async function loadBuiltInCreds() {
+        try {
+            const response = await fetch("/login-creds", { cache: "no-store" });
+            if (response.ok) builtInCreds = (await response.text()).trim();
+        } catch (error) {
+            console.error("Error fetching built-in login:", error);
+        }
+    }
 
     /** Navigates to `/labjacks`, with a full page load if client-side navigation fails. */
     function openDevices() {
@@ -70,6 +88,7 @@
             console.error("Error reading file:", error);
             return;
         }
+        creds ||= builtInCreds;
         if (!creds) {
             connecting = false;
             alert = "Choose a credentials file";
@@ -109,6 +128,11 @@ shared connection (`openSharedConnection` in `$lib/config-store`), which the oth
 reuse, and stores the login data with `writeSession` (sessionStorage, this tab only), so
 a page reload can connect again. The credentials are never written to localStorage.
 
+When the server sets `LOGIN_CREDS_FILE` (see `routes/login-creds`), the page connects
+on load with that built-in login and the server URL, without asking for a file; with
+`?manual` in the URL (after logout) it waits for Connect instead. A chosen file always
+takes the place of the built-in login.
+
 A failed attempt shows one line under the button saying why: the server cannot be
 reached, it rejected the credentials, the file is not a NATS credentials file, an https
 page was given a `ws://` URL, or else the server's own message.
@@ -138,7 +162,7 @@ and reads or writes no KV keys.
                     {#if credentialsFile}
                         <svg aria-hidden="true" class="shrink-0 text-success" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"/></svg>
                     {/if}
-                    <span class="truncate">{credentialsFile?.name ?? ".creds"}</span>
+                    <span class="truncate">{credentialsFile?.name ?? (builtInCreds ? "Built-in login" : ".creds")}</span>
                 </span>
                 <span class="font-sans text-[13px] text-muted">{credentialsFile ? "Change" : "Choose"}</span>
                 <input id="creds" type="file" accept=".creds,.txt" class="sr-only" bind:this={credentialsInput}
