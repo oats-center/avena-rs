@@ -28,14 +28,14 @@
     // A tab that is already logged in goes on to the device list. Otherwise start from
     // the last server; a file picked before hydration fired no `change`, so show it.
     // When the server has a built-in login, connect with it at once, unless the URL
-    // has `?manual` (set by logout) or the user already picked a file.
+    // has `?manual` (set by logout).
     onMount(() => {
         if (readSession()) return void openDevices();
         serverName = localStorage.getItem(SERVER_ITEM) ?? serverName;
         credentialsFile = credentialsInput?.files?.[0] ?? credentialsFile;
         void loadBuiltInCreds().then(() => {
             const manual = new URLSearchParams(window.location.search).has("manual");
-            if (builtInCreds && !manual && !credentialsFile) void connectToNats();
+            if (builtInCreds && !manual) void connectToNats();
         });
     });
 
@@ -129,9 +129,8 @@ reuse, and stores the login data with `writeSession` (sessionStorage, this tab o
 a page reload can connect again. The credentials are never written to localStorage.
 
 When the server sets `LOGIN_CREDS_FILE` (see `routes/login-creds`), the page connects
-on load with that built-in login and the server URL, without asking for a file; with
-`?manual` in the URL (after logout) it waits for Connect instead. A chosen file always
-takes the place of the built-in login.
+on load with that built-in login and the server URL, and the credentials field is
+hidden; with `?manual` in the URL (after logout) it waits for Connect instead.
 
 A failed attempt shows one line under the button saying why: the server cannot be
 reached, it rejected the credentials, the file is not a NATS credentials file, an https
@@ -155,6 +154,7 @@ and reads or writes no KV keys.
             <label class="cap" for="server">Server</label>
             <input id="server" type="text" class="field num bg-base-100" bind:value={serverName} autocomplete="url" />
         </div>
+        {#if !builtInCreds}
         <div class="flex flex-col gap-2">
             <label class="cap" for="creds">Credentials</label>
             <label for="creds" class="field num flex cursor-pointer items-center justify-between gap-3 bg-base-100 focus-within:border-primary">
@@ -162,13 +162,14 @@ and reads or writes no KV keys.
                     {#if credentialsFile}
                         <svg aria-hidden="true" class="shrink-0 text-success" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"/></svg>
                     {/if}
-                    <span class="truncate">{credentialsFile?.name ?? (builtInCreds ? "Built-in login" : ".creds")}</span>
+                    <span class="truncate">{credentialsFile?.name ?? ".creds"}</span>
                 </span>
                 <span class="font-sans text-[13px] text-muted">{credentialsFile ? "Change" : "Choose"}</span>
                 <input id="creds" type="file" accept=".creds,.txt" class="sr-only" bind:this={credentialsInput}
                     onchange={() => { credentialsFile = credentialsInput?.files?.[0] ?? credentialsFile; alert = ""; }} />
             </label>
         </div>
+        {/if}
         <button id="connect" type="submit" class="btn-main mt-2 text-[15px]" disabled={loading} aria-busy={loading}>Connect</button>
         {#if alert}<p id="login-error" class="break-words text-sm text-error" role="alert">{alert}</p>{/if}
     </form>
