@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import { goto } from "$app/navigation";
+    import { env } from "$env/dynamic/public";
     import { openSharedConnection, readSession, writeSession } from "$lib/config-store";
 
     /** localStorage item holding the last server URL that connected. */
@@ -8,9 +9,10 @@
 
     /**
      * WebSocket URL of central NATS as typed by the user. A bare host is accepted too
-     * (see `connectWithReason` in `$lib/nats.svelte`).
+     * (see `connectWithReason` in `$lib/nats.svelte`). Starts from the server's
+     * `PUBLIC_DEFAULT_SERVER`, else central NATS.
      */
-    let serverName = $state("ws://nats1.oats:8080");
+    let serverName = $state(env.PUBLIC_DEFAULT_SERVER?.trim() || "ws://nats1.oats:8080");
     /** File chosen in the credentials input, kept to show its name. */
     let credentialsFile = $state<File | null>(null);
     let loading = $state(false);
