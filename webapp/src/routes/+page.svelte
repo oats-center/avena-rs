@@ -20,6 +20,8 @@
     let alert = $state("");
     /** Built-in login from the server (`/login-creds`), used when no file is chosen. */
     let builtInCreds = $state("");
+    /** True when `/login-creds` failed or answered with a server error: the box is down. */
+    let serverDown = $state(false);
     /** The credentials file input, read again at submit time. */
     let credentialsInput = $state<HTMLInputElement | null>(null);
     /** True while a connection attempt is running, so a second submit is ignored. */
@@ -39,12 +41,23 @@
         });
     });
 
-    /** Fetches the server's built-in login into `builtInCreds`; leaves it empty if there is none. */
+    /**
+     * Fetches the server's built-in login into `builtInCreds`; leaves it empty if there is
+     * none (404). When the request fails or the server answers with an error (the box is
+     * offline behind a proxy, say), `alert` says so, since a credentials file will not
+     * help then.
+     */
     async function loadBuiltInCreds() {
         try {
             const response = await fetch("/login-creds", { cache: "no-store" });
             if (response.ok) builtInCreds = (await response.text()).trim();
+            else if (response.status !== 404) {
+                serverDown = true;
+                alert = `The server is not responding (HTTP ${response.status}). Try again later.`;
+            }
         } catch (error) {
+            serverDown = true;
+            alert = "The server cannot be reached. Try again later.";
             console.error("Error fetching built-in login:", error);
         }
     }
@@ -154,7 +167,7 @@ and reads or writes no KV keys.
             <label class="cap" for="server">Server</label>
             <input id="server" type="text" class="field num bg-base-100" bind:value={serverName} autocomplete="url" />
         </div>
-        {#if !builtInCreds}
+        {#if !builtInCreds && !serverDown}
         <div class="flex flex-col gap-2">
             <label class="cap" for="creds">Credentials</label>
             <label for="creds" class="field num flex cursor-pointer items-center justify-between gap-3 bg-base-100 focus-within:border-primary">
