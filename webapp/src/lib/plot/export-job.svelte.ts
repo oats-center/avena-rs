@@ -20,8 +20,10 @@ import {
     PROCESS_CAP_SAMPLES,
     RAW_ONLY,
     tooLongMessage,
-    type BundleContents
+    type BundleContents,
+    type CameraSource
 } from '../bundle/bundle';
+import { httpCameraSource } from '../bundle/camera-source';
 import { downloadExportViaNats, type ExportRequestPayload, type ExportStreamOptions } from '../exporter';
 import type { Session } from '../config-store';
 import type { LabJackConfig } from '../labjack-config';
@@ -79,6 +81,8 @@ export interface ExportDeps {
     connect: typeof connect;
     download: typeof downloadExportViaNats;
     saveBlob: typeof saveBlobViaLink;
+    /** Camera recordings for a bundle with `contents.camera`. Default: `/camera/recordings`. */
+    camera?: CameraSource;
 }
 
 /** One export: its state for the dialog, and how to start and cancel it. */
@@ -121,7 +125,7 @@ export class ExportJob {
         if (this.abort) return;
         const { config } = form;
         const contents = form.contents ?? RAW_ONLY;
-        if (!needsData(contents) && !contents.calibration) {
+        if (!needsData(contents) && !contents.calibration && !contents.camera) {
             this.state = { s: 'form', error: 'Choose what to download' };
             return;
         }
@@ -255,7 +259,8 @@ export class ExportJob {
             contents,
             write: writable ? (bytes) => writable.write(bytes) : collect,
             signal,
-            maxSamples: writable ? PROCESS_CAP_SAMPLES : MEMORY_CAP_SAMPLES
+            maxSamples: writable ? PROCESS_CAP_SAMPLES : MEMORY_CAP_SAMPLES,
+            camera: this.deps.camera ?? httpCameraSource
         });
         try {
             let missing: number[] = [];

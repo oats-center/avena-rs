@@ -6,8 +6,9 @@
 // Bumping CACHE_NAME makes `activate` delete that cache and reload open pages once.
 const CACHE_NAME = 'avena-dashboard-v2';
 const PRECACHE = ['/manifest.json', '/icon-192.png', '/icon-512.png', '/favicon.png'];
-// Never cached: the built-in login and the live camera stream.
-const NO_CACHE = ['/login-creds', '/camera'];
+// Never cached: the built-in login, and the live camera and its recordings (large).
+const NO_CACHE = ['/login-creds'];
+const NO_CACHE_PREFIX = ['/camera'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -34,7 +35,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== self.location.origin || NO_CACHE.includes(url.pathname)) return;
+  if (request.method !== 'GET' || url.origin !== self.location.origin || NO_CACHE.includes(url.pathname) || NO_CACHE_PREFIX.some((p) => url.pathname.startsWith(p))) return;
   event.respondWith((async () => {
     try {
       const response = await fetch(request);

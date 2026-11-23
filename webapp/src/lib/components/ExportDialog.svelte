@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount } from "svelte";
+    import { env } from "$env/dynamic/public";
     import {
         ALL_CONTENTS,
         estimateSamples,
@@ -74,14 +75,17 @@
     let includeFiltered = $state(hasFilters);
 
     /** The files of the download, with the box each one has in the checklist. */
+    /** True when the server records the camera (`PUBLIC_CAMERA=1`): the download can include it. */
+    const hasCamera = env.PUBLIC_CAMERA === "1";
     const contentOptions: { key: keyof BundleContents; label: string }[] = [
         { key: "report", label: "Report" },
         { key: "calibrated", label: "Calibrated data" },
         { key: "raw", label: "Raw data" },
-        { key: "calibration", label: "Calibration" }
+        { key: "calibration", label: "Calibration" },
+        ...(hasCamera ? [{ key: "camera" as const, label: "Camera (about 9 MB per 5 min)" }] : [])
     ];
     /** What is ticked in the checklist. */
-    let ticked = $state<BundleContents>({ ...ALL_CONTENTS });
+    let ticked = $state<BundleContents>({ ...ALL_CONTENTS, camera: hasCamera });
     /** Most samples that can be processed: fewer where the .zip is built in memory. */
     const inMemory = !hasSavePicker();
     const cap = inMemory ? MEMORY_CAP_SAMPLES : PROCESS_CAP_SAMPLES;
@@ -96,9 +100,10 @@
         report: ticked.report && !tooLong,
         calibrated: ticked.calibrated && !tooLong,
         raw: ticked.raw,
-        calibration: ticked.calibration
+        calibration: ticked.calibration,
+        camera: hasCamera && !!ticked.camera
     });
-    const nothing = $derived(!needsData(contents) && !contents.calibration);
+    const nothing = $derived(!needsData(contents) && !contents.calibration && !contents.camera);
 
     const view = $derived(job.state);
     /** True from the save dialog until the download ends; the form is locked. */
@@ -277,7 +282,7 @@ the dialog stays open and names them. While downloading, only Cancel closes it.
                             id="export-content-{option.key}"
                             type="checkbox"
                             class="h-[18px] w-[18px] accent-primary"
-                            checked={contents[option.key]}
+                            checked={!!contents[option.key]}
                             onchange={(event) => (ticked = { ...ticked, [option.key]: event.currentTarget.checked })}
                             disabled={exporting || blocked}
                         />

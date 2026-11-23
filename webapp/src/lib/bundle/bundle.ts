@@ -34,6 +34,29 @@ export interface BundleContents {
     raw: boolean;
     /** `calibration.json`. */
     calibration: boolean;
+    /** `camera/`: the recorded camera segments of the range and their frame times. */
+    camera?: boolean;
+}
+
+/** One recorded camera segment, as `/camera/recordings` lists it. */
+export interface CameraSegment {
+    /** File name, e.g. `20261123T162500Z.mp4`. */
+    name: string;
+    /** Start and end, Unix ms. */
+    start: number;
+    end: number;
+    /** Size, bytes. */
+    bytes: number;
+}
+
+/** Where the bundle gets camera recordings from (the webapp's `/camera/recordings`). */
+export interface CameraSource {
+    /** The segments that overlap the range. */
+    list(startIso: string, endIso: string, signal?: AbortSignal): Promise<CameraSegment[]>;
+    /** A segment's MP4 bytes. */
+    video(name: string, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>>;
+    /** A segment's frame times: `pts_s,capture_unix_s` per frame. */
+    frames(name: string, signal?: AbortSignal): Promise<string>;
 }
 
 /** Only the raw CSV: the download as it was before the bundle. */
@@ -63,7 +86,8 @@ export const BUNDLE_FILES = {
 } as const;
 
 /** True when the download is an archive, false for the plain CSV. */
-export const isZip = (contents: BundleContents): boolean => contents.report || contents.calibrated || contents.calibration;
+export const isZip = (contents: BundleContents): boolean =>
+    contents.report || contents.calibrated || contents.calibration || !!contents.camera;
 /** True when samples have to be held and processed. */
 export const needsProcessing = (contents: BundleContents): boolean => contents.report || contents.calibrated;
 /** True when the exporter has to be asked for data at all. */
@@ -140,6 +164,8 @@ export interface BundleOptions {
     timeZone?: string;
     /** Default: {@link appBuild}. */
     build?: BuildInfo;
+    /** Camera recordings, used when `contents.camera` is set. */
+    camera?: CameraSource;
 }
 
 /** What {@link BundleBuilder.finish} reports. */
@@ -168,6 +194,8 @@ function zoneName(timeZone: string, at: number): string {
 const cell = (text: string) => (/[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text);
 /** A value with nine significant digits; empty for a missing one. */
 const value = (x: number) => (Number.isFinite(x) ? String(Number(x.toPrecision(9))) : '');
+/** Frame-times file of a segment: `20261123T162500Z.mp4` → `20261123T162500Z.frames.csv`. */
+export const frameFile = (segment: string) => segment.replace(/\.mp4$/, '.frames.csv');
 const channelLabel = (channel: number) => `ch${String(channel).padStart(2, '0')}`;
 
 /** Builds one download bundle. */
@@ -240,6 +268,32 @@ export class BundleBuilder {
         };
     }
 
+    /**
+     * Writes one camera segment: its MP4, streamed, then its frame times.
+     *
+     * @param segment - The segment, from {@link CameraSource.list}.
+     */
+    private async cameraSegment(segment: CameraSegment): Promise<void> {
+        const camera = this.options.camera!;
+        const { signal } = this.options;
+        const name = `camera/${segment.name}`;
+        const entry = this.zip.file(name);
+        this.files.push(name);
+        const reader = (await camera.video(segment.name, signal)).getReader();
+        try {
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                await entry.write(value);
+                await this.tick();
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        await entry.close();
+        await this.text(`camera/${frameFile(segment.name)}`, await camera.frames(segment.name, signal));
+    }
+
     /** Writes a whole text as one file. */
     private async text(name: string, text: string): Promise<void> {
         const out = this.open(name);
@@ -310,10 +364,14 @@ export class BundleBuilder {
 
         const processed = this.reader ? await this.process() : null;
         if (processed && contents.calibrated) await this.calibrated(processed);
+        const segments = contents.camera && this.options.camera
+            ? await this.options.camera.list(startIso, endIso, this.options.signal)
+            : [];
+        const cameraFiles = segments.flatMap((s) => [`camera/${s.name}`, `camera/${frameFile(s.name)}`]);
 
         const timeZone = this.options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
         if (contents.calibration) {
-            const files = [...this.files, BUNDLE_FILES.calibration, ...(contents.report ? [BUNDLE_FILES.report] : [])];
+            const files = [...this.files, BUNDLE_FILES.calibration, ...(contents.report ? [BUNDLE_FILES.report] : []), ...cameraFiles];
             const info = buildCalibrationInfo({
                 config,
                 channels: this.options.channels,
@@ -341,6 +399,7 @@ export class BundleBuilder {
             );
             await this.text(BUNDLE_FILES.report, html);
         }
+        for (const segment of segments) await this.cameraSegment(segment);
         await this.zip.finish();
         return { bytes: this.zip.bytesWritten, files: this.files, processed };
     }

@@ -9,7 +9,8 @@ import {
     needsProcessing,
     RAW_ONLY,
     tooLongMessage,
-    type BundleContents
+    type BundleContents,
+    type CameraSource
 } from './bundle';
 import { TooManySamplesError } from './csv-reader';
 import { readReportPayload, REPORT_MAX_POINTS } from './report';
@@ -21,7 +22,7 @@ const startIso = new Date(START_MS).toISOString();
 const endIso = new Date(START_MS + SECONDS * 1000).toISOString();
 
 /** Runs a CSV through a builder in awkward chunks and returns the archive. */
-async function build(csv: string, contents: BundleContents, extra: { signal?: AbortSignal; maxSamples?: number } = {}) {
+async function build(csv: string, contents: BundleContents, extra: { signal?: AbortSignal; maxSamples?: number; camera?: CameraSource } = {}) {
     const parts: Uint8Array[] = [];
     const builder = new BundleBuilder({
         config,
@@ -222,5 +223,33 @@ describe('BundleBuilder, end to end', () => {
         const finishing = builder.finish();
         abort.abort();
         await expect(finishing).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('adds the camera segments of the range and their frame times under camera/', async () => {
+        const video = new Uint8Array(200_000).map((_, i) => i % 251);
+        const asked: string[] = [];
+        const camera: CameraSource = {
+            async list(start, end) {
+                asked.push(`${start} ${end}`);
+                return [{ name: '20261123T162500Z.mp4', start: 0, end: 1, bytes: video.length }];
+            },
+            async video() {
+                return new ReadableStream({ start(c) { c.enqueue(video.slice(0, 70_000)); c.enqueue(video.slice(70_000)); c.close(); } });
+            },
+            async frames() {
+                return 'pts_s,capture_unix_s\n0.0,1795451100.79\n';
+            }
+        };
+        const { csv } = syntheticCsv(false);
+        const { result, archive } = await build(csv, { ...RAW_ONLY, calibration: true, camera: true }, { camera });
+        const entries = readZip(archive);
+        const byName = new Map(entries.map((e) => [e.name, e.data]));
+        expect(asked).toEqual([`${startIso} ${endIso}`]);
+        expect(byName.get('camera/20261123T162500Z.mp4')).toEqual(video);
+        expect(new TextDecoder().decode(byName.get('camera/20261123T162500Z.frames.csv'))).toContain('1795451100.79');
+        expect(result.files).toContain('camera/20261123T162500Z.mp4');
+        const info = JSON.parse(new TextDecoder().decode(byName.get('calibration.json')));
+        expect(info.files).toContain('camera/20261123T162500Z.frames.csv');
+        expect(isZip({ ...RAW_ONLY, camera: true })).toBe(true);
     });
 });
