@@ -82,7 +82,7 @@
         { key: "calibrated", label: "Calibrated data" },
         { key: "raw", label: "Raw data" },
         { key: "calibration", label: "Calibration" },
-        ...(hasCamera ? [{ key: "camera" as const, label: "Camera (about 9 MB per 5 min)" }] : [])
+        ...(hasCamera ? [{ key: "camera" as const, label: "Camera (about 30 MB per 5 min)" }] : [])
     ];
     /** What is ticked in the checklist. */
     let ticked = $state<BundleContents>({ ...ALL_CONTENTS, camera: hasCamera });
