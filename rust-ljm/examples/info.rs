@@ -24,7 +24,7 @@ fn main() {
         ljm_mode::init_ljm().expect("Failed to init LJM");
     }
 
-    let handle = labjack::open_labjack_from_env().expect("Could not open LabJack");
+    let handle = labjack::open_from_env().expect("Could not open LabJack");
 
     println!("Opened LabJack, got handle: {}", handle);
 

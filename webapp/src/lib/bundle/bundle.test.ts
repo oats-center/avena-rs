@@ -8,10 +8,12 @@ import {
     needsData,
     needsProcessing,
     RAW_ONLY,
+    rawFile,
     tooLongMessage,
     type BundleContents,
     type CameraSource
 } from './bundle';
+import { newVwireConfig } from '../labjack-config';
 import { TooManySamplesError } from './csv-reader';
 import { readReportPayload, REPORT_MAX_POINTS } from './report';
 import { awkwardChunks, config, env, nodeModule, expectedVelocity, FS, G2_SHARE, pulsePeaks, SECONDS, START_MS, syntheticCsv } from './test-helpers';
@@ -202,6 +204,11 @@ describe('BundleBuilder, end to end', () => {
         expect(supply.t0).toBeCloseTo(1, 1);
         expect(supply.t0 + supply.dt * supply.y.length).toBeCloseTo(48, 1);
         await save({ 'report_no_events.html': html });
+    });
+
+    it('names the raw file by what a device measures', () => {
+        expect(rawFile(config)).toBe('raw_volts.csv');
+        expect(rawFile(newVwireConfig())).toBe('raw.csv');
     });
 
     it('streams raw data and the calibration alone without reading the samples', async () => {

@@ -28,7 +28,7 @@ use ljmrs::{LJMError, LJMLibrary};
 /// (`STREAM_IS_ACTIVE`).
 ///
 /// It shows up when an earlier session left a stream running on the device. The
-/// self-test write in [`open_streamer_labjack_from_env`] then fails with this code
+/// self-test write in [`open_from_env`] then fails with this code
 /// until the stream is stopped.
 const STREAM_IS_ACTIVE_ERROR: i32 = 2605;
 
@@ -125,21 +125,6 @@ fn is_stream_active_error(err: &LJMError) -> bool {
     ljm_error_code(err) == Some(STREAM_IS_ACTIVE_ERROR)
 }
 
-/// Opens the configured LabJack for the default streamer path.
-///
-/// Calls [`open_streamer_labjack_from_env`].
-///
-/// # Returns
-///
-/// The LJM device handle.
-///
-/// # Errors
-///
-/// Same as [`open_streamer_labjack_from_env`].
-pub fn open_labjack_from_env() -> Result<i32, LJMError> {
-    open_streamer_labjack_from_env()
-}
-
 /// Opens, verifies, and self-tests the LabJack configured by environment.
 ///
 /// Opens a T7 over Ethernet at the configured IP address, then checks the device
@@ -159,7 +144,7 @@ pub fn open_labjack_from_env() -> Result<i32, LJMError> {
 /// cannot be opened, the handle info cannot be read, the device is not a T7, its
 /// IP or serial number does not match, or the self-test read or write fails
 /// (including after `stream_stop`, or if `stream_stop` itself fails).
-pub fn open_streamer_labjack_from_env() -> Result<i32, LJMError> {
+pub fn open_from_env() -> Result<i32, LJMError> {
     let requested_ip = required_labjack_ip_from_env()?;
     let expected_serial = requested_labjack_serial_from_env();
     let requested_name = env_identifier("LABJACK_NAME");

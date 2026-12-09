@@ -58,7 +58,7 @@ export type CalibrationSpec =
       unit?: string;
     };
 
-/** Unit of raw LabJack readings, and of every identity calibration. */
+/** Unit of raw LabJack readings (other devices have their own, see `rawUnit`). */
 export const RAW_UNIT = "V";
 
 /** Unit of strain produced by {@link strainBridgeCalibration}. */
@@ -169,25 +169,27 @@ function cleanText(value: unknown): string | undefined {
 /**
  * Works out the unit a channel's calibrated values are in.
  *
- * - Identity: always {@link RAW_UNIT}, whatever else is configured.
+ * - Identity: always the raw unit, whatever else is configured.
  * - Otherwise the calibration's own `unit` when set.
  * - Otherwise (configs written before calibrations had a unit) the channel's
- *   `measurement_units` entry, unless it is blank or `V`: `V` was the value filled in
+ *   `measurement_units` entry, unless it is blank or the raw unit, which was the value filled in
  *   when nobody chose a unit, so it says nothing about a calibrated channel.
  *
  * @param calibration - Normalized calibration of the channel.
  * @param measurementUnit - The channel's `measurement_units` entry, if any.
+ * @param raw - Unit of the channel's raw values. Default {@link RAW_UNIT}.
  * @returns The unit, or `undefined` when a calibrated channel has no known unit.
  */
 export function resolveCalibrationUnit(
   calibration: CalibrationSpec,
-  measurementUnit?: string | null
+  measurementUnit?: string | null,
+  raw: string = RAW_UNIT
 ): string | undefined {
-  if (calibration.type === "identity") return RAW_UNIT;
+  if (calibration.type === "identity") return raw;
   const own = cleanText(calibration.unit);
   if (own) return own;
   const legacy = cleanText(measurementUnit);
-  return legacy && legacy !== RAW_UNIT ? legacy : undefined;
+  return legacy && legacy !== raw ? legacy : undefined;
 }
 
 /** Inputs of {@link strainBridgeCalibration}, as printed on a strain gauge certificate and set on the amplifier. */

@@ -41,6 +41,10 @@ name = "streamer"
 path = "src/main.rs"
 
 [[bin]]
+name = "vwire"
+path = "src/vwire.rs"
+
+[[bin]]
 name = "archiver"
 path = "src/store.rs"
 

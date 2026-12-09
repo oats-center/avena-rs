@@ -89,7 +89,7 @@ The settings button on a card, or the "Add device" tile, opens
 [`DeviceSetup`](components.md#devicesetup) in place of the list. It edits a copy
 and returns it. The page writes the result to
 `<site>.<box>.<source>.config`. From there the edge node's streamer picks the
-change up within seconds (see [LabJack configuration](../reference/kv-config.md)).
+change up within seconds (see [device configuration](../reference/kv-config.md)).
 Writes and deletes use the shared connection. Closing the
 screen with unsaved changes asks first. Delete device sits at the bottom of the
 setup screen's Advanced section and asks for confirmation.
@@ -184,7 +184,7 @@ is labelled V until the unit is set in the configuration.
 ### Noise filters
 
 A channel with `filters` in its configuration (see
-[LabJack configuration](../reference/kv-config.md#filters)) is filtered on the
+[device configuration](../reference/kv-config.md#filters)) is filtered on the
 way into its buffer by `src/lib/plot/live-filter.ts`: spikes and the 10 Hz and
 11.9 Hz square waves are removed from the raw volts, the calibration is applied,
 then the causal high-pass and low-pass filters run. Each point keeps both

@@ -10,7 +10,7 @@
  * @module
  */
 import { RAW_UNIT, resolveCalibrationUnit, type CalibrationSpec } from '../calibration';
-import { channelsOf, type ChannelFields } from '../labjack-config';
+import { channelsOf, inputName, rawUnit, type ChannelFields } from '../labjack-config';
 import { geophoneResponse } from './quantity';
 
 /** Unit description of one channel, from {@link describeChannelUnit}. */
@@ -42,20 +42,22 @@ export interface ChannelUnitInfo {
  */
 export function describeChannelUnit(
     calibration: CalibrationSpec,
-    measurementUnit: string | undefined | null
+    measurementUnit: string | undefined | null,
+    raw: string = RAW_UNIT
 ): ChannelUnitInfo {
     if (calibration.type === 'identity') {
         const configured = (measurementUnit ?? '').trim();
-        const warning = configured && configured !== RAW_UNIT
-            ? `The configured unit is ${configured}, but the channel has no calibration, so values are raw volts.`
+        const rawName = raw === RAW_UNIT ? 'raw volts' : `raw ${raw}`;
+        const warning = configured && configured !== raw
+            ? `The configured unit is ${configured}, but the channel has no calibration, so values are ${rawName}.`
             : undefined;
-        return { unit: RAW_UNIT, calibrated: false, tag: 'raw volts', warning };
+        return { unit: raw, calibrated: false, tag: rawName, warning };
     }
 
-    const unit = resolveCalibrationUnit(calibration, measurementUnit);
+    const unit = resolveCalibrationUnit(calibration, measurementUnit, raw);
     if (unit === undefined) {
         return {
-            unit: RAW_UNIT,
+            unit: raw,
             calibrated: true,
             tag: `calibrated: ${calibration.type} → unit not set`,
             warning: 'This channel has a calibration but no unit. Edit the LabJack config and choose the unit the calibration converts to.'
@@ -75,7 +77,7 @@ export function describeChannelUnit(
  */
 export function channelUnitInfo(settings: ChannelFields | null | undefined, channel: number): ChannelUnitInfo {
     const row = settings ? channelsOf(settings).find((candidate) => candidate.channel === channel) : undefined;
-    return describeChannelUnit(row?.calibration ?? { type: 'identity' }, row?.unit);
+    return describeChannelUnit(row?.calibration ?? { type: 'identity' }, row?.unit, rawUnit(settings, channel));
 }
 
 /** One enabled channel as the plot page lists it, from {@link plotChannels}. */
@@ -93,12 +95,14 @@ export interface PlotChannel {
 }
 
 /**
- * Returns the name a channel is shown by: its configured name, else `AIN<n>`.
+ * Returns the name a channel is shown by: its configured name, else its input name
+ * (`AIN<n>`, `VW<n>`, `T<n>`, see `inputName`).
  *
  * @param row - The channel's row from `channelsOf`.
+ * @param settings - The device's settings, which say what kind of input it is.
  */
-export function channelName(row: { channel: number }): string {
-    return (row as { name?: string }).name?.trim() || `AIN${row.channel}`;
+export function channelName(row: { channel: number; name?: string }, settings?: ChannelFields | null): string {
+    return row.name?.trim() || inputName(settings, row.channel);
 }
 
 /**
@@ -110,8 +114,8 @@ export function channelName(row: { channel: number }): string {
 export function plotChannels(settings: ChannelFields): PlotChannel[] {
     return channelsOf(settings).map((row, index) => ({
         channel: row.channel,
-        name: channelName(row),
-        unit: describeChannelUnit(row.calibration, row.unit).unit,
+        name: channelName(row, settings),
+        unit: describeChannelUnit(row.calibration, row.unit, rawUnit(settings, row.channel)).unit,
         colorVar: `--s${index % 8}`,
         geophone: geophoneResponse(row) !== null
     }));

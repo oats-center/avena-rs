@@ -221,7 +221,7 @@ export class ExportJob {
     /**
      * Downloads the CSV into a `.zip` bundle and saves it.
      *
-     * Each chunk goes through the builder (into `raw_volts.csv` and the sample arrays)
+     * Each chunk goes through the builder (into the raw CSV and the sample arrays)
      * before it is acknowledged. With a file, the archive is written to it as it is
      * made; without one its bytes are collected and saved through a download link at
      * the end. If anything fails or the export is cancelled, the file is aborted, which

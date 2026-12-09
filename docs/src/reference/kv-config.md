@@ -1,4 +1,4 @@
-# LabJack configuration
+# Device configuration
 
 Each edge node's recording settings are one JSON document in the NATS key-value
 bucket `avenabox`, under the key `<site_id>.<box_id>.<source_id>.config`, for
@@ -53,10 +53,10 @@ the box is set up.
 | `max_channels` | integer | Number of analog inputs the webapp offers. The streamer does not use it. |
 | `site_id` | string | Site name, the first token of every subject. |
 | `box_id` | string | Edge node name, the second token. |
-| `source_type` | string | Kind of source, `labjack`. |
+| `source_type` | string | Kind of source: `labjack`, or `vwire` for a [vibrating-wire device](#vibrating-wire-devices). |
 | `source_id` | string | Name of this LabJack in subjects, the third token. |
 | `nats_subject` | string | Subject root, `avenars`. |
-| `nats_stream` | string | JetStream stream holding the live samples, `labjacks`. |
+| `nats_stream` | string | JetStream stream holding the live samples: `labjacks`, `vwire` for a vibrating-wire device. |
 | `rotate_secs` | integer | Length of an archive file's time window, in seconds. Files cover aligned windows, so 300 gives :00 to :05, :05 to :10, and so on. Changing it restarts the stream. |
 | `sensor_settings` | object | What to record, below. |
 
@@ -106,6 +106,33 @@ A channel count between two columns uses the next larger one (3 channels use the
 `8 / channels`. The webapp's setup screen refuses a `scan_rate_hz` above the
 limit. The streamer does not check it: the LabJack rejects or lowers a rate it
 cannot reach. Changing `gains` restarts the stream.
+
+## Vibrating-wire devices
+
+A document with `source_type` `vwire` describes a Campbell CR6 logger with
+GRANITE VWIRE 305 modules, read by the `vwire` service instead of the streamer.
+It holds the same fields, read this way:
+
+| Field | Meaning |
+|---|---|
+| `sensor_settings.vwire.logger` | Host name or IP address of the CR6 (PakBus/TCP, port 6785). |
+| `sensor_settings.vwire.modules` | CPI addresses (1 to 125) of the VWIRE 305 modules, in channel order. |
+| `sensor_settings.vwire.sweeps` | Optional excitation sweep per gauge, keyed by channel number as a string: `[low, high]` in Hz, within 290 to 6000 and low below high. A gauge without one sweeps 290 to 6000 Hz. |
+| `scan_rate_hz` | Gauge readings per second. The webapp offers 1, 10, 20, 50 and 100; the service takes any rate up to 100 Hz with a whole number of milliseconds per scan. |
+| `channels_enabled` | Gauge `8m + k` is input `k + 1` of module `m` (`VW1` is channel 0). Channel `100 + g` is the thermistor of gauge `g` (`T1` is channel 100), read once a second. |
+| `gains`, `scans_per_read` | Not used. |
+
+Gauges are published in Hz and thermistors in °C; a calibration converts from
+those as it does from volts. The webapp's strain gauge preset is the polynomial
+`[−G·f0²/1000, 0, G/1000]`, which gives microstrain `G·(f² − f0²)/1000` for gauge
+factor `G` and zero reading `f0`.
+
+The service writes the CR6 program from these settings, uploads it as
+`CPU:avena_<hash>.CR6` and runs it, so changing the rate, modules, sweeps or
+enabled channels replaces the program (the logger pauses for a few seconds while
+it compiles). It keeps the CR6 clock within 50 ms of the box's. The CR6 buffers
+about two hours of records at 100 Hz, and after a restart the service publishes
+what it missed.
 
 ## Calibrations
 

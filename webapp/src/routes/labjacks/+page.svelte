@@ -4,7 +4,7 @@
     import DeviceCard from "$lib/components/DeviceCard.svelte";
     import DeviceSetup from "$lib/components/DeviceSetup.svelte";
     import { planSparklines } from "$lib/device-live";
-    import { newLabJackConfig, type LabJackConfig } from "$lib/labjack-config";
+    import { newLabJackConfig, newVwireConfig, type LabJackConfig } from "$lib/labjack-config";
     import type { NatsService } from "$lib/nats.svelte";
 
     /** Where the first load (or a retry) stands. Cards and "Add" exist only in `ready`. */
@@ -225,8 +225,8 @@ latest calibrated value; any other device receives one message every 2 s from on
 channel, for the state only. Cards unsubscribe when the page is left, the setup screen
 opens or their config changes. The card body links to
 `/labjacks/plots/<asset_number>?key=<kv key>`; the settings button
-opens `DeviceSetup` in place of the list, as does the "Add device" tile with a starter
-config. Delete is inside the setup screen. A failed delete, or a move that left its old
+opens `DeviceSetup` in place of the list, as do the add tile's halves (LabJack, vibrating
+wire) with a starter config. Delete is inside the setup screen. A failed delete, or a move that left its old
 key behind, is a dismissible line above the cards.
 -->
 <svelte:head>
@@ -286,11 +286,15 @@ key behind, is a dismissible line above the cards.
                             fullRate={noView.has(key)} onNoView={() => (noView = new Set(noView).add(key))}
                             onEdit={() => setEditor({ s: "editing", key, original: config })} />
                     {/each}
-                    <button type="button" id="add-device" class="flex min-h-[240px] items-center justify-center gap-2.5 rounded-xl border border-dashed border-edge text-[15px] text-muted hover:text-base-content"
-                        onclick={() => setEditor({ s: "adding", draft: newLabJackConfig() })}>
-                        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 3v12M3 9h12"/></svg>
-                        Add device
-                    </button>
+                    <div class="grid min-h-[240px] grid-rows-2 divide-y divide-dashed divide-edge rounded-xl border border-dashed border-edge text-[15px] text-muted">
+                        {#each [["add-device", "LabJack", newLabJackConfig], ["add-vwire", "Vibrating wire", newVwireConfig]] as const as [id, label, starter]}
+                            <button type="button" {id} class="flex items-center justify-center gap-2.5 hover:text-base-content"
+                                onclick={() => setEditor({ s: "adding", draft: starter() })}>
+                                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 3v12M3 9h12"/></svg>
+                                {label}
+                            </button>
+                        {/each}
+                    </div>
                 </div>
             {/if}
         </main>

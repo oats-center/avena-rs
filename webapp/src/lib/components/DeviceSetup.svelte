@@ -5,10 +5,17 @@
         channelsOf,
         duplicateErrors,
         findSensorType,
+        gaugeCount,
+        GAUGES_PER_MODULE,
+        inputName,
         normalizeLabJackConfig,
-        SENSOR_TYPES,
+        rawUnit,
+        sensorTypes,
+        sweepOf,
+        TEMPERATURE_OFFSET,
         toggleChannel,
         validateConfig,
+        VW_RATES,
         withChannels,
         type ChannelConfig,
         type LabJackConfig
@@ -16,7 +23,16 @@
     import type { ChannelFilterSettings } from "$lib/filter-settings";
     import { planFilters } from "$lib/filters";
     import { GAINS, gigabytesPerDay, inputRange, maxScanRate, streamGain } from "$lib/rate-limit";
-    import { copyToSameType, geophoneCalibration, geophoneInputs, withSensorType, type GeophoneInputs } from "$lib/sensor-presets";
+    import {
+        copyToSameType,
+        geophoneCalibration,
+        geophoneInputs,
+        vwStrainCalibration,
+        vwStrainInputs,
+        withSensorType,
+        type GeophoneInputs,
+        type VwStrainInputs
+    } from "$lib/sensor-presets";
 
     /** Component props. See the `@component` block below. */
     interface Props {
@@ -31,8 +47,9 @@
 
     let { config, isAddingNew, others, saveError = "", onSave, onClose, onDelete }: Props = $props();
 
-    /** Column layout shared by the channel table's header and rows. */
+    /** Column layout shared by the channel table's header and rows; a vibrating-wire table has a thermistor column. */
     const GRID = "grid grid-cols-[64px_76px_150px_200px_minmax(0,1fr)_44px] items-center gap-3 px-4";
+    const VW_GRID = "grid grid-cols-[64px_76px_150px_200px_minmax(0,1fr)_72px_44px] items-center gap-3 px-4";
     /** Layout of a group of parameter fields. */
     const FIELDS = "grid grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-3.5";
     /** Checkbox look. */
@@ -71,6 +88,10 @@
     /** `formData` as JSON at mount, used to tell whether there are unsaved edits. */
     const initialJson = JSON.stringify($state.snapshot(formData));
     const sensor = $derived(formData.sensor_settings);
+    /** The CR6 settings of a vibrating-wire device; `undefined` for a LabJack. The kind never changes while editing. */
+    const vw = $derived(sensor.vwire);
+    /** Inputs listed in the channel table: LabJack inputs below `max_channels`, or the gauges of the modules. */
+    const inputs = $derived(Array.from({ length: vw ? gaugeCount(sensor) : formData.max_channels || 0 }, (_, index) => index));
     /** One row per enabled channel, in channel order. */
     const rows = $derived(channelsOf(sensor));
     const byChannel = $derived(new Map(rows.map((row) => [row.channel, row])));
@@ -79,7 +100,7 @@
     /** Fastest scan rate at this gain and channel count; `null` when the gain cannot stream them. */
     const maxRate = $derived(maxScanRate(gain, rows.length));
     const overRate = $derived(maxRate !== null && sensor.scan_rate_hz > maxRate);
-    const perDay = $derived(gigabytesPerDay(Number(sensor.scan_rate_hz) || 0, rows.length));
+    const perDay = $derived(gigabytesPerDay(Number(sensor.scan_rate_hz) || 0, rows.filter((row) => row.channel < TEMPERATURE_OFFSET).length, !!vw));
     /** Set by the first Save, after which every validation message is shown. */
     let saveAttempted = $state(false);
     /**
@@ -188,6 +209,32 @@
     function setUnit(row: ChannelConfig, unit: string) {
         const cal = row.calibration.type === "identity" ? { type: "linear" as const, a: 1, b: 0 } : row.calibration;
         patchChannel(row.channel, { calibration: { ...cal, unit } });
+    }
+
+    /** Changes the gauge factor or zero frequency of a vibrating-wire strain gauge. */
+    function setVwStrain(row: ChannelConfig, patch: Partial<VwStrainInputs>): boolean {
+        const calibration = vwStrainCalibration({ ...vwStrainInputs(row.calibration), ...patch });
+        if (calibration) patchChannel(row.channel, { calibration });
+        return calibration !== null;
+    }
+
+    /** Sets one end of a gauge's sweep, Hz. */
+    function setSweep(channel: number, end: 0 | 1, hz: number) {
+        if (!formData.sensor_settings.vwire) return;
+        const sweep = sweepOf(formData.sensor_settings.vwire, channel);
+        sweep[end] = hz;
+        formData.sensor_settings.vwire.sweeps = { ...formData.sensor_settings.vwire.sweeps, [String(channel)]: sweep };
+    }
+
+    /** Reads the module address box (`20, 10`); keeps the box when it holds no address. */
+    function setModules(input: HTMLInputElement) {
+        const modules = input.value.split(/[\s,]+/).filter(Boolean).map(Number);
+        if (!formData.sensor_settings.vwire || modules.length === 0 || !modules.every(Number.isInteger)) {
+            input.value = formData.sensor_settings.vwire?.modules.join(", ") ?? "";
+            return;
+        }
+        formData.sensor_settings.vwire.modules = modules;
+        formData.max_channels = modules.length * GAUGES_PER_MODULE;
     }
 
     /** Changes one geophone parameter. Returns `false` when the result is not a calibration. */
@@ -323,12 +370,21 @@ Props:
     {@const filters = row.filters ?? {}}
     {@const skipped = planFilters(filters, sensor.scan_rate_hz).skipped}
     <div class="{FIELDS} border-b border-line bg-base-200 py-4 pl-[92px] pr-4">
-        {#if kind === "geophone"}
+        {#if vw}
+            {@const sweep = sweepOf(vw, ch)}
+            {@render num(`sweep-low-${ch}`, "Sweep from", sweep[0], "Hz", (n) => n !== undefined && setSweep(ch, 0, n))}
+            {@render num(`sweep-high-${ch}`, "Sweep to", sweep[1], "Hz", (n) => n !== undefined && setSweep(ch, 1, n))}
+        {/if}
+        {#if vw && kind === "strain"}
+            {@const strain = vwStrainInputs(cal)}
+            {@render num(`factor-${ch}`, "Gauge factor", strain.factor, "", (n) => setVwStrain(row, { factor: n }))}
+            {@render num(`zero-${ch}`, "Zero reading", strain.zeroHz, "Hz", (n) => setVwStrain(row, { zeroHz: n }))}
+        {:else if kind === "geophone"}
             {@const geophone = geophoneInputs(cal)}
             {@render num(`sensitivity-${ch}`, "Sensitivity", geophone.sensitivity, "V/(m/s)", (n) => setGeophone(row, { sensitivity: n }))}
             {@render num(`f0-${ch}`, "Natural frequency", geophone.f0, "Hz", (n) => setGeophone(row, { f0: n }))}
             {@render num(`damping-${ch}`, "Damping", geophone.damping, "", (n) => setGeophone(row, { damping: n }))}
-        {:else if kind !== "voltage"}
+        {:else if kind !== "voltage" && kind !== "frequency"}
             {#if kind === "moisture" || kind === "custom" || cal.type === "polynomial"}
                 <div class="flex flex-col gap-1.5">
                     <span id="formula-{ch}" class="cap">Formula</span>
@@ -347,7 +403,7 @@ Props:
                 </div>
             {:else}
                 {@const linear = linearOf(row)}
-                {@render num(`slope-${ch}`, "Slope", linear.a, unit && `${unit}/V`, (a) => setLinear(row, { a }))}
+                {@render num(`slope-${ch}`, "Slope", linear.a, unit && `${unit}/${rawUnit(sensor, ch)}`, (a) => setLinear(row, { a }))}
                 {@render num(`offset-${ch}`, "Offset", linear.b, unit, (b) => setLinear(row, { b }))}
             {/if}
             {#if kind === "custom" || (cal.type !== "identity" && !cal.unit)}
@@ -358,7 +414,7 @@ Props:
                     {#if !unit}{@render err("calibration_units")}{/if}
                 </div>
             {/if}
-            {#if kind === "strain"}
+            {#if kind === "strain" && !vw}
                 <div role="group" aria-label="Bridge" class="{FIELDS} col-span-full border-t border-line pt-3.5">
                     {#each BRIDGE as [key, label, boxUnit]}
                         <div class="flex flex-col gap-1.5">
@@ -430,6 +486,27 @@ Props:
         {#if saveError}<p class="text-sm text-error" role="alert">{saveError}</p>{/if}
 
         <section aria-label="Acquisition" class="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-4">
+            {#if vw}
+            <div class="panel flex flex-col gap-3 p-4">
+                <span id="rate-label" class="cap">Rate</span>
+                <div role="group" aria-labelledby="rate-label" class="seg num grid grid-cols-5">
+                    {#each VW_RATES as option}
+                        <button type="button" id="rate-{option}" aria-pressed={sensor.scan_rate_hz === option}
+                            onclick={() => (formData.sensor_settings.scan_rate_hz = option)}>{option}</button>
+                    {/each}
+                </div>
+                <span class="num text-[13px] text-soft">Hz</span>
+                {@render err("scan_rate_hz")}
+            </div>
+            <div class="panel flex flex-col gap-3 p-4">
+                <label class="cap" for="logger">Logger</label>
+                <input id="logger" type="text" class="field num" placeholder="192.168.1.20" bind:value={vw.logger} />
+                {@render err("logger")}
+                <label class="cap" for="modules">Modules</label>
+                <input id="modules" type="text" class="field num" value={vw.modules.join(", ")} onchange={(event) => setModules(event.currentTarget)} />
+                {@render err("modules")}
+            </div>
+            {:else}
             <div class="panel flex flex-col gap-3 p-4">
                 <label class="cap" for="rate">Rate</label>
                 <div class="flex items-baseline gap-2">
@@ -457,36 +534,49 @@ Props:
                 <span class="num text-[13px] text-soft">{inputRange(gain)}</span>
                 {#if maxRate === null}<p class="text-[13px] text-error">Gain 1000 supports one channel</p>{/if}
             </div>
+            {/if}
             <div class="panel flex flex-col gap-3 p-4">
                 <span class="cap">Storage</span>
-                <span class="num text-lg">{perDay.toFixed(perDay < 10 ? 1 : 0)} GB<span class="text-sm text-muted"> / day</span></span>
+                <span class="num text-lg">{perDay < 1 ? (perDay * 1000).toFixed(0) : perDay.toFixed(perDay < 10 ? 1 : 0)} {perDay < 1 ? "MB" : "GB"}<span class="text-sm text-muted"> / day</span></span>
             </div>
         </section>
 
         <section aria-label="Channels" class="panel overflow-x-auto">
             <div class="min-w-[760px]">
-                <div class="{GRID} cap border-b border-line py-2.5">
-                    <span>On</span><span>Input</span><span>Name</span><span>Sensor</span><span>Output</span><span></span>
+                <div class="{vw ? VW_GRID : GRID} cap border-b border-line py-2.5">
+                    <span>On</span><span>Input</span><span>Name</span><span>Sensor</span><span>Output</span>{#if vw}<span>°C</span>{/if}<span></span>
                 </div>
-                {#each Array.from({ length: formData.max_channels || 0 }, (_, index) => index) as channel (channel)}
+                {#each inputs as channel (channel)}
                     {@const row = byChannel.get(channel)}
                     {@const open = expanded === channel}
-                    <div class="{GRID} border-b border-line py-1.5">
+                    {@const input = inputName(sensor, channel)}
+                    <div class="{vw ? VW_GRID : GRID} border-b border-line py-1.5">
                         <label class="-ml-3 grid h-11 w-11 place-items-center">
-                            <input type="checkbox" aria-label="AIN{channel} on" class={CHECK} checked={!!row}
+                            <input type="checkbox" aria-label="{input} on" class={CHECK} checked={!!row}
                                 onchange={() => setRows(toggleChannel(rows, channel, sensor))} />
                         </label>
-                        <span class="num text-[13px] {row ? 'text-soft' : 'text-muted'}">AIN{channel}</span>
+                        <span class="num text-[13px] {row ? 'text-soft' : 'text-muted'}">{input}</span>
                         {#if row}
-                            <input type="text" aria-label="AIN{channel} name" class="field h-10 min-w-0" value={row.name ?? ""}
+                            <input type="text" aria-label="{input} name" class="field h-10 min-w-0" value={row.name ?? ""}
                                 onchange={(event) => patchChannel(channel, { name: event.currentTarget.value })} />
-                            <select id="sensor-{channel}" aria-label="AIN{channel} sensor" class="field h-10 min-w-0" value={row.format}
-                                onchange={(event) => patchChannel(channel, withSensorType(row, event.currentTarget.value))}>
-                                {#each SENSOR_TYPES as type}<option value={type.format}>{type.label}</option>{/each}
-                                {#if !findSensorType(row.format)}<option value={row.format}>{row.format}</option>{/if}
+                            <select id="sensor-{channel}" aria-label="{input} sensor" class="field h-10 min-w-0" value={row.format}
+                                onchange={(event) => patchChannel(channel, withSensorType(row, event.currentTarget.value, !!vw))}>
+                                {#each sensorTypes(sensor) as type}<option value={type.format}>{type.label}</option>{/each}
+                                {#if !sensorTypes(sensor).some((type) => type.format === row.format)}<option value={row.format}>{row.format}</option>{/if}
                             </select>
                             <span class="num text-[13px] text-soft">{row.unit ?? ""}</span>
-                            <button type="button" class="btn-icon" aria-label="{open ? 'Collapse' : 'Expand'} AIN{channel}" aria-expanded={open}
+                        {:else}
+                            <span></span><span></span><span></span>
+                        {/if}
+                        {#if vw}
+                            <label class="-ml-3 grid h-11 w-11 place-items-center">
+                                <input type="checkbox" aria-label="{inputName(sensor, channel + TEMPERATURE_OFFSET)} on" class={CHECK}
+                                    checked={byChannel.has(channel + TEMPERATURE_OFFSET)}
+                                    onchange={() => setRows(toggleChannel(rows, channel + TEMPERATURE_OFFSET, sensor))} />
+                            </label>
+                        {/if}
+                        {#if row}
+                            <button type="button" class="btn-icon" aria-label="{open ? 'Collapse' : 'Expand'} {input}" aria-expanded={open}
                                 onclick={() => toggleExpanded(channel)}>
                                 <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}/></svg>
                             </button>
@@ -497,6 +587,7 @@ Props:
             </div>
         </section>
         {@render err("channels_enabled")}
+        {@render err("sweeps")}
 
         <details class="panel px-4" bind:open={advancedOpen}>
             <summary class="flex min-h-[48px] cursor-pointer items-center text-sm text-soft">Advanced</summary>
@@ -505,13 +596,15 @@ Props:
                     {@render field("asset_number", "Asset number", formData.asset_number, (v) => (formData.asset_number = v), "number")}
                     {@render field("site_id", "Site", formData.site_id, (v) => (formData.site_id = v))}
                     {@render field("box_id", "Box", formData.box_id, (v) => (formData.box_id = v))}
-                    {@render field("source_type", "Source type", formData.source_type, (v) => (formData.source_type = v))}
+                    {#if !vw}{@render field("source_type", "Source type", formData.source_type, (v) => (formData.source_type = v))}{/if}
                     {@render field("source_id", "Source", formData.source_id, (v) => (formData.source_id = v))}
                     {@render field("nats_subject", "NATS subject", formData.nats_subject, (v) => (formData.nats_subject = v))}
                     {@render field("nats_stream", "NATS stream", formData.nats_stream, (v) => (formData.nats_stream = v))}
                     {@render field("rotate_secs", "Rotate seconds", formData.rotate_secs, (v) => (formData.rotate_secs = v), "number")}
-                    {@render field("scans_per_read", "Scans per read", sensor.scans_per_read, (v) => (formData.sensor_settings.scans_per_read = v), "number")}
-                    {@render field("max_channels", "Max channels", formData.max_channels, (v) => (formData.max_channels = v), "number")}
+                    {#if !vw}
+                        {@render field("scans_per_read", "Scans per read", sensor.scans_per_read, (v) => (formData.sensor_settings.scans_per_read = v), "number")}
+                        {@render field("max_channels", "Max channels", formData.max_channels, (v) => (formData.max_channels = v), "number")}
+                    {/if}
                 </div>
                 {#if onDelete}
                     <button type="button" id="delete" class="btn-line self-start border-error/50 text-error" onclick={onDelete}>Delete device</button>

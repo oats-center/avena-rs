@@ -114,7 +114,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use async_nats::{ConnectOptions, HeaderMap};
+use async_nats::HeaderMap;
 use async_trait::async_trait;
 use axum::{
     Router,
@@ -141,6 +141,7 @@ use serde_json::json;
 use std::io::Write as _;
 mod archive_flush;
 mod calibration;
+mod config;
 mod filters;
 mod nats_config;
 mod subjects;
@@ -637,33 +638,10 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Connects to NATS using the standard credentials and server environment.
-///
-/// Loads the credentials file named by `NATS_CREDS_FILE` (default `apt.creds`) and
-/// connects to the servers listed in `NATS_SERVERS` (see
-/// [`nats_config::servers_from_env`]).
-///
-/// # Errors
-///
-/// Returns an error if the credentials file cannot be loaded, if `NATS_SERVERS`
-/// is invalid or empty, or if the connection fails.
-async fn connect_nats_from_env() -> Result<async_nats::Client> {
-    let creds_path = std::env::var("NATS_CREDS_FILE").unwrap_or_else(|_| "apt.creds".into());
-    let opts = ConnectOptions::with_credentials_file(creds_path)
-        .await
-        .map_err(|e| anyhow!("failed to load NATS creds: {e}"))?;
-    let servers = nats_config::servers_from_env().map_err(|e| anyhow!("{e}"))?;
-    let client = opts
-        .connect(servers)
-        .await
-        .map_err(|e| anyhow!("NATS connect failed: {e}"))?;
-    Ok(client)
-}
-
 /// Reads the box identifier required to construct the worker request subject.
 ///
 /// Uses `EXPORT_BOX_ID`, falling back to `BOX_ID`, and passes the value through
-/// [`sanitize_token`].
+/// [`subjects::sanitize_token`].
 ///
 /// # Errors
 ///
@@ -671,53 +649,15 @@ async fn connect_nats_from_env() -> Result<async_nats::Client> {
 fn worker_box_id_from_env() -> Result<String> {
     std::env::var("EXPORT_BOX_ID")
         .or_else(|_| std::env::var("BOX_ID"))
-        .map(|value| sanitize_token(&value))
+        .map(|value| subjects::sanitize_token(&value))
         .map_err(|_| anyhow!("worker mode requires EXPORT_BOX_ID or BOX_ID"))
-}
-
-/// Normalizes namespace text into a subject-safe token.
-///
-/// Trims the input, lowercases ASCII letters, keeps ASCII digits, `-` and `_`,
-/// turns whitespace, `.` and `/` into `-`, and drops every other character. Leading
-/// and trailing `-` are removed.
-///
-/// # Arguments
-///
-/// * `raw` - Text to normalize, such as a box id.
-///
-/// # Returns
-///
-/// The normalized token, or `unknown` if nothing is left.
-///
-/// # Examples
-///
-/// ```text
-/// sanitize_token(" MU1.Box ") == "mu1-box"
-/// sanitize_token("***")       == "unknown"
-/// ```
-fn sanitize_token(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-        } else if ch.is_whitespace() || ch == '.' || ch == '/' {
-            out.push('-');
-        }
-    }
-
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    }
 }
 
 /// Runs exporter worker mode by subscribing to one NATS request subject.
 ///
-/// Connects with [`connect_nats_from_env`] and subscribes to
+/// Connects with [`config::connect_local`] and subscribes to
 /// `<NATS_SUBJECT>.<SITE_ID>.<box>.<source>.export.request` built by
-/// [`subjects::archive_export_request_subject`]. Each incoming request is handled in
+/// [`subjects::Source::export_request`]. Each incoming request is handled in
 /// its own Tokio task, with no limit on concurrent exports, and answered on the
 /// message's reply subject by [`process_nats_request`]. Requests without a reply
 /// subject are logged and dropped. If a request fails, the error is logged and a
@@ -737,34 +677,22 @@ fn sanitize_token(raw: &str) -> String {
 /// Returns an error if the NATS connection fails, if neither `EXPORT_BOX_ID` nor
 /// `BOX_ID` is set, or if the subscription cannot be created.
 async fn run_worker(parquet_root: PathBuf) -> Result<()> {
-    let client = connect_nats_from_env().await?;
+    let (client, _) = config::connect_local().await?;
     let nats_subject = std::env::var("NATS_SUBJECT").unwrap_or_else(|_| "avenars".to_string());
     let site_id = std::env::var("SITE_ID").unwrap_or_else(|_| "unknown-site".to_string());
     let box_id = worker_box_id_from_env()?;
-    let source_type = std::env::var("SOURCE_TYPE").unwrap_or_else(|_| "labjack".to_string());
-    let source_id = std::env::var("SOURCE_ID").ok();
-    let labjack_name = std::env::var("LABJACK_NAME").ok();
-    let asset = std::env::var("ASSET_NUMBER")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok());
-    let subject = subjects::archive_export_request_subject(
-        &nats_subject,
-        asset,
-        Some(&site_id),
-        Some(&box_id),
-        labjack_name.as_deref(),
-        Some(&source_type),
-        source_id.as_deref(),
-    );
-    let flush_subject = subjects::archive_flush_subject(
-        &nats_subject,
-        asset,
-        Some(&site_id),
-        Some(&box_id),
-        labjack_name.as_deref(),
-        Some(&source_type),
-        source_id.as_deref(),
-    );
+    let source = subjects::Source {
+        root: nats_subject,
+        asset: std::env::var("ASSET_NUMBER")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok()),
+        site_id: Some(site_id),
+        box_id: Some(box_id),
+        name: std::env::var("LABJACK_NAME").ok(),
+        source_id: std::env::var("SOURCE_ID").ok(),
+    };
+    let subject = source.export_request();
+    let flush_subject = source.flush();
     let flush_timeout = flush_timeout_from_env()?;
     let flusher: Option<Arc<dyn ArchiveFlusher>> = flush_timeout.map(|timeout| {
         println!(

@@ -34,7 +34,7 @@ avenars.<site_id>.<box_id>.<source_id>.export.request
 | `format` | no | `csv`, the default and the only format supported. |
 | `download_name` | no | File name reported in the `meta` frame. Default `labjack_asset<NNN>_<start>_<end>.csv`. |
 | `ack_subject` | no | Subject the client acknowledges chunks on. Strongly recommended; see below. |
-| `filters` | no | Noise filters per channel, keyed by channel number as a string, in the shape of the config's `sensor_settings.filters` (see [LabJack configuration](kv-config.md#filters)). When a requested channel has any filter on, the CSV gets a `filtered_value` column; see [Filtered values](#filtered-values). |
+| `filters` | no | Noise filters per channel, keyed by channel number as a string, in the shape of the config's `sensor_settings.filters` (see [device configuration](kv-config.md#filters)). When a requested channel has any filter on, the CSV gets a `filtered_value` column; see [Filtered values](#filtered-values). |
 
 ## Replies
 
@@ -140,7 +140,7 @@ How it is computed, for each filtered channel:
   stretches are processed in blocks of 65,536 samples, each backward pass
   starting from the settling margin past the block, so memory stays bounded.
 - Filters that cannot run at the data's rate (see
-  [LabJack configuration](kv-config.md#filters)) are skipped.
+  [device configuration](kv-config.md#filters)) are skipped.
 
 An exporter from before this field ignores it and sends the five plain columns.
 

@@ -83,8 +83,10 @@ export interface ProcessedChannel {
     plan: FilterPlan | null;
     /** Sample times, Unix ms with fraction, strictly ascending. */
     times: Float64Array;
-    /** Raw volts. */
+    /** Raw values: volts, or for a vibrating-wire device Hz and °C. */
     raw: Float64Array;
+    /** Unit of `raw`; `V` when absent. */
+    rawUnit?: string;
     /** Calibrated and filtered values; for a geophone the corrected velocity, mm/s. */
     values: Float64Array;
     /** Index of the first sample after each gap, ascending. */

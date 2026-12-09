@@ -74,7 +74,7 @@ missing or empty.
 | `ip` | yes | The LabJack's reserved IPv4 address. |
 | `serial` | yes | The LabJack's serial number. The streamer refuses a different device. |
 | `rotate_secs` | yes | Archive file window in seconds, normally `300`. |
-| `sensor_settings` | yes | Initial recording settings. `scans_per_read` and `scan_rate_hz` are required and `channels_enabled` must not be empty. The whole object is copied into the [LabJack configuration](kv-config.md). |
+| `sensor_settings` | yes | Initial recording settings. `scans_per_read` and `scan_rate_hz` are required and `channels_enabled` must not be empty. The whole object is copied into the [device configuration](kv-config.md). |
 | `max_failures` | no | Becomes `STREAMER_MAX_LABJACK_FAILURES`. Default `5`. |
 | `retry_delay_secs` | no | Becomes `STREAMER_LABJACK_RETRY_DELAY_SECS`. Default `5`. |
 | `identifier`, `usb_id`, `open_order` | no | Written to the environment but effectively unused: the streamer opens the LabJack by `ip`, and falls back to `identifier` only when no IP is set, which the renderer does not allow. |

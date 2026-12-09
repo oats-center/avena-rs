@@ -200,7 +200,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let site_id = std::env::var("SITE_ID").ok();
     let box_id = std::env::var("BOX_ID").ok();
     let labjack_name = std::env::var("LABJACK_NAME").ok();
-    let source_type = std::env::var("SOURCE_TYPE").ok();
     let source_id = std::env::var("SOURCE_ID").ok();
 
     let out_dir_str = std::env::var("OUTPUT_DIR").unwrap_or_else(|_| "outputs".to_string());
@@ -213,15 +212,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Subscribe to all per-channel subjects for this asset
-    let wildcard = subjects::live_labjack_stream_subject(
-        &subject_prefix,
-        asset_number,
-        site_id.as_deref(),
-        box_id.as_deref(),
-        labjack_name.as_deref(),
-        source_type.as_deref(),
-        source_id.as_deref(),
-    );
+    let wildcard = subjects::Source {
+        root: subject_prefix.clone(),
+        asset: Some(asset_number),
+        site_id,
+        box_id,
+        name: labjack_name,
+        source_id,
+    }
+    .live_wildcard();
     println!("Subscribing to subject '{}'", wildcard);
 
     let servers = nats_config::servers_from_env()

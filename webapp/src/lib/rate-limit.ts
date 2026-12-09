@@ -65,16 +65,20 @@ export function maxScanRate(gain: unknown, channels: number): number | null {
     return eight === null ? null : Math.floor((eight * 8) / channels);
 }
 
-/** Archive bytes per sample, measured on stored Parquet files of this system. */
-const BYTES_PER_SAMPLE = 0.84;
+/**
+ * Archive bytes per sample, measured on stored Parquet files of this system: LabJack
+ * volts compress to 0.84; vibrating-wire frequencies, noisy in every bit, to 4.8.
+ */
+const BYTES_PER_SAMPLE = { labjack: 0.84, vwire: 4.8 };
 
 /**
  * Estimates the archive space a setup uses.
  *
  * @param scanRateHz - Scans per second per channel.
- * @param channels - Number of enabled channels.
+ * @param channels - Number of enabled channels (gauges, for a vibrating-wire device).
+ * @param vwire - True for a vibrating-wire device.
  * @returns Gigabytes (10⁹ bytes) per day.
  */
-export function gigabytesPerDay(scanRateHz: number, channels: number): number {
-    return (scanRateHz * channels * BYTES_PER_SAMPLE * 86400) / 1e9;
+export function gigabytesPerDay(scanRateHz: number, channels: number, vwire = false): number {
+    return (scanRateHz * channels * BYTES_PER_SAMPLE[vwire ? 'vwire' : 'labjack'] * 86400) / 1e9;
 }

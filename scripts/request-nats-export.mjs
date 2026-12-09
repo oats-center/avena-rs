@@ -15,7 +15,7 @@ function usage() {
 
 Options:
   --servers <comma-separated URLs>  default: nats1.oats,nats2.oats
-  --creds <path>                    default: /etc/avena-rs/apt.creds
+  --creds <path>                    default: /etc/avena-rs/apt.creds; "none" for none
   --report <path>                   save the JSON result as well
   --timeout-seconds <number>        default: 120`);
 }
@@ -57,7 +57,7 @@ const servers = (options.servers ?? "nats://nats1.oats:4222,nats://nats2.oats:42
 const credsPath = options.creds ?? "/etc/avena-rs/apt.creds";
 const nc = await connect({
   servers,
-  authenticator: credsAuthenticator(readFileSync(credsPath)),
+  authenticator: credsPath === "none" ? undefined : credsAuthenticator(readFileSync(credsPath)),
   name: "avena-nats-export-check",
 });
 

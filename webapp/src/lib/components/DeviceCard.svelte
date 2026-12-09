@@ -11,9 +11,8 @@
         type LiveState,
         type SparkRow
     } from "$lib/device-live";
-    import { channelsOf, findSensorType, type LabJackConfig } from "$lib/labjack-config";
+    import { channelsOf, inputName, inputSummary, sensorLabel, type LabJackConfig } from "$lib/labjack-config";
     import type { NatsService } from "$lib/nats.svelte";
-    import { inputRange } from "$lib/rate-limit";
 
     interface Props {
         /** KV key of the config; goes into the plot link and `data-device`. */
@@ -80,15 +79,15 @@
      * Groups the channels by sensor type, for a card without sparklines.
      *
      * @returns One entry per sensor type and unit, in channel order: the type's label,
-     *   the channel names (`AIN<n>` for a channel without one) and the unit.
+     *   the channel names (the input name for a channel without one) and the unit.
      */
     function channelGroups(): { label: string; names: string[]; unit: string }[] {
         const groups = new Map<string, { label: string; names: string[]; unit: string }>();
         for (const row of channelsOf(sensor)) {
             const unit = row.unit ?? "";
             const key = `${row.format} ${unit}`;
-            if (!groups.has(key)) groups.set(key, { label: findSensorType(row.format)?.label ?? row.format, names: [], unit });
-            groups.get(key)!.names.push(row.name ?? `AIN${row.channel}`);
+            if (!groups.has(key)) groups.set(key, { label: sensorLabel(row.format), names: [], unit });
+            groups.get(key)!.names.push(row.name ?? inputName(sensor, row.channel));
         }
         return [...groups.values()];
     }
@@ -96,7 +95,7 @@
 
 <!--
 @component
-One device on the device list: name, live state, scan rate, channel count, input range,
+One device on the device list: name, live state, rate, channel count, inputs (input range or modules),
 its channels, and the settings button. The body links to
 `/labjacks/plots/<asset_number>?key=<kv key>`.
 
@@ -122,7 +121,7 @@ It unsubscribes when it is removed or its config changes.
             </span>
         </div>
         <div class="num flex gap-5 text-sm text-soft">
-            <span>{sensor.scan_rate_hz} Hz</span><span>{sensor.channels_enabled.length} ch</span><span>{inputRange(sensor.gains)}</span>
+            <span>{sensor.scan_rate_hz} Hz</span><span>{sensor.channels_enabled.length} ch</span><span>{inputSummary(sensor)}</span>
         </div>
         {#if rows.length > 0}
             <ul class="flex flex-col gap-1.5 text-[13px]">

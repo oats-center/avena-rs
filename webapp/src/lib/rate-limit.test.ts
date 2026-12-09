@@ -49,5 +49,6 @@ describe('gigabytesPerDay', () => {
     it('is rate × channels × 0.84 bytes × 86400 s', () => {
         expect(gigabytesPerDay(500, 6)).toBeCloseTo(0.2177, 4);
         expect(gigabytesPerDay(0, 6)).toBe(0);
+        expect(gigabytesPerDay(100, 8, true)).toBeCloseTo(0.3318, 4);
     });
 });

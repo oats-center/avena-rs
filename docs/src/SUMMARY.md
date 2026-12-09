@@ -20,7 +20,7 @@
 
 # Reference
 
-- [LabJack configuration](reference/kv-config.md)
+- [Device configuration](reference/kv-config.md)
 - [Box profile](reference/profile.md)
 - [Environment variables](reference/environment.md)
 - [NATS subjects](reference/subjects.md)

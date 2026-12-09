@@ -4,16 +4,15 @@
     import { page } from "$app/stores";
     import { env } from "$env/dynamic/public";
     import { configStore, readSession, sharedConnection } from "$lib/config-store";
-    import type { LabJackConfig } from "$lib/labjack-config";
     import type { NatsService } from "$lib/nats.svelte";
     import ExportDialog from "$lib/components/ExportDialog.svelte";
     import ScopePlot from "$lib/components/ScopePlot.svelte";
+    import { inputSummary, type LabJackConfig } from "$lib/labjack-config";
     import { parseAssetNumberParam } from "$lib/plot/route";
     import { seedManualYLimits, type YRange } from "$lib/plot/axis";
     import { connectionColorClass, connectionLabel, type LiveConnectionState } from "$lib/plot/connection";
     import {
         WINDOW_PRESETS_SEC,
-        inputRangeVolts,
         isTriggerMode,
         pickInitialPlotChannels,
         plotChannelLimit,
@@ -671,7 +670,7 @@ opens with the range the plot shows and the shown channels.
             <h1 class="mr-4 text-lg font-semibold">{labjackConfig?.labjack_name ?? `LabJack ${assetNumber}`}</h1>
             {#if labjackConfig}
                 <span class="num text-[13px] text-muted">
-                    {labjackConfig.sensor_settings.scan_rate_hz} Hz{feed?.source === "view" ? ` · view ${Number(feed.liveRateHz.toFixed(1))} Hz` : ""} · ±{inputRangeVolts(labjackConfig.sensor_settings.gains)} V
+                    {labjackConfig.sensor_settings.scan_rate_hz} Hz{feed?.source === "view" ? ` · view ${Number(feed.liveRateHz.toFixed(1))} Hz` : ""} · {inputSummary(labjackConfig.sensor_settings)}
                 </span>
             {/if}
         </div>

@@ -239,16 +239,6 @@ export function snapshotKeepMs(xWindowSec: number): number {
 }
 
 /**
- * Converts the config's `gains` setting to the input range of the LabJack.
- *
- * @param gains - 1, 10, 100 or 1000.
- * @returns The range in volts on either side of 0: 10, 1, 0.1 or 0.01.
- */
-export function inputRangeVolts(gains: number): number {
-    return Number((10 / (gains > 0 ? gains : 1)).toPrecision(6));
-}
-
-/**
  * Stream problems of one channel as text, or `null` when there is nothing to
  * report.
  *

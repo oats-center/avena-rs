@@ -5,7 +5,6 @@ import {
     WINDOW_PRESETS_SEC,
     defaultWindowSec,
     deriveAutoTimeWindowSec,
-    inputRangeVolts,
     isTriggerMode,
     pickInitialPlotChannels,
     requiredBufferPoints,
@@ -101,11 +100,9 @@ describe('snapshotKeepMs', () => {
 });
 
 describe('labels', () => {
-    it('knows the trigger modes and the input range of each gain', () => {
+    it('knows the trigger modes', () => {
         expect(isTriggerMode('free_run')).toBe(false);
         expect(isTriggerMode('trigger_normal')).toBe(true);
-        expect([1, 10, 100, 1000].map(inputRangeVolts)).toEqual([10, 1, 0.1, 0.01]);
-        expect(inputRangeVolts(0)).toBe(10);
     });
     it('summarises stream problems', () => {
         const none = { dropped: 3, gaps: 0, resets: 0, skipped: 0, decodeErrors: 0 };

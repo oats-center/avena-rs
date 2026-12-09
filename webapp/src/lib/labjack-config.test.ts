@@ -4,7 +4,12 @@ import {
     channelsOf,
     DEFAULT_SENSOR_SETTINGS,
     findSensorType,
+    inputName,
+    inputSummary,
+    isVwire,
     newLabJackConfig,
+    newVwireConfig,
+    rawUnit,
     normalizeLabJackConfig,
     normalizeSensorSettings,
     SENSOR_TYPES,
@@ -596,5 +601,69 @@ describe('validateConfig', () => {
         expect(validateConfig(normalizeLabJackConfig(c)!, [])).toEqual({
             calibration_units: 'Choose the unit of the calibration on channel 6.'
         });
+    });
+});
+
+describe('vibrating-wire devices', () => {
+    /** A valid vibrating-wire config with `patch` merged into its sensor settings. */
+    const device = (patch: Record<string, unknown> = {}) =>
+        normalizeLabJackConfig({
+            labjack_name: 'VW bench',
+            asset_number: 3001,
+            source_type: 'vwire',
+            sensor_settings: {
+                scan_rate_hz: 100,
+                channels_enabled: [0, 1, 100],
+                vwire: { logger: '192.168.15.100', modules: [20] },
+                ...patch
+            }
+        })!;
+
+    it('keeps source_type and the vwire block together', () => {
+        const fromType = normalizeLabJackConfig({ source_type: 'vwire', sensor_settings: {} })!;
+        expect(fromType.sensor_settings.vwire).toEqual({ logger: '', modules: [20] });
+        expect(fromType.max_channels).toBe(8);
+        const fromBlock = normalizeLabJackConfig({ sensor_settings: { vwire: { logger: ' cr6 ', modules: [20, 10] } } })!;
+        expect(fromBlock.source_type).toBe('vwire');
+        expect(fromBlock.sensor_settings.vwire?.logger).toBe('cr6');
+        expect(fromBlock.max_channels).toBe(16);
+        expect('vwire' in newLabJackConfig().sensor_settings).toBe(false);
+        expect(isVwire(newVwireConfig().sensor_settings)).toBe(true);
+        expect(newVwireConfig().nats_stream).toBe('vwire');
+    });
+
+    it('names inputs and raw units by device kind', () => {
+        const vw = device().sensor_settings;
+        expect([inputName(vw, 0), inputName(vw, 7), inputName(vw, 100)]).toEqual(['VW1', 'VW8', 'T1']);
+        expect([rawUnit(vw, 3), rawUnit(vw, 103)]).toEqual(['Hz', '°C']);
+        expect([inputName(undefined, 3), rawUnit(undefined, 3)]).toEqual(['AIN3', 'V']);
+        expect(inputSummary(vw)).toBe('1 × VWIRE 305');
+        expect(inputSummary(newLabJackConfig().sensor_settings)).toBe('±10 V');
+    });
+
+    it('stores raw gauges in Hz and thermistors in °C', () => {
+        const s = device().sensor_settings;
+        expect(channelsOf(s).map((row) => [row.channel, row.format, row.unit])).toEqual([
+            [0, 'frequency', 'Hz'],
+            [1, 'frequency', 'Hz'],
+            [100, 'temperature', '°C']
+        ]);
+        expect(s.measurement_units).toEqual(['Hz', 'Hz', '°C']);
+        expect(s.calibrations?.['0']).toEqual({ type: 'identity', unit: 'Hz' });
+    });
+
+    it('accepts a valid device', () => {
+        expect(validateConfig(device(), [])).toEqual({});
+        expect(validateConfig(newVwireConfig(), [])).toMatchObject({ logger: 'Logger address is required' });
+    });
+
+    it('refuses what the CR6 program cannot do', () => {
+        const errors = (patch: Record<string, unknown>) => validateConfig(device(patch), []);
+        expect(errors({ scan_rate_hz: 30 }).scan_rate_hz).toContain('1, 10, 20, 50, 100');
+        expect(errors({ vwire: { logger: 'cr6', modules: [20, 20] } }).modules).toBe('A module address is listed twice');
+        expect(errors({ vwire: { logger: 'cr6', modules: [200] } }).modules).toBe('Module addresses are 1 to 125');
+        expect(errors({ channels_enabled: [0, 8] }).channels_enabled).toBe('VW9 is beyond the modules');
+        expect(errors({ channels_enabled: [108] }).channels_enabled).toBe('T9 is beyond the modules');
+        expect(errors({ vwire: { logger: 'cr6', modules: [20], sweeps: { '2': [1000, 800] } } }).sweeps).toContain('VW3');
     });
 });

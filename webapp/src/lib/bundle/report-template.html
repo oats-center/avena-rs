@@ -31,6 +31,7 @@
 
   .controls { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; margin-bottom: 16px; }
   .seg { display: inline-flex; max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  [hidden] { display: none !important; }
   .seg button, .btn {
     appearance: none; border: 0; border-right: 1px solid var(--line); background: transparent; color: var(--text2);
     font: inherit; padding: 7px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; min-height: 36px;
@@ -365,7 +366,7 @@
     num(D.rateHz).replace(/\.0+$/, "") + " Hz",
     D.range,
     D.events.length + (D.events.length === 1 ? " event" : " events")
-  ].join(" · ");
+  ].filter(Boolean).join(" · ");
   $("foot").textContent = D.notes.join(" · ");
 
   $("events").addEventListener("click", function (e) { var b = e.target.closest("button"); if (b) select(+b.dataset.ev); });

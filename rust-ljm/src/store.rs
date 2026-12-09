@@ -1,42 +1,22 @@
-//! The `archiver` binary: writes LabJack scans from NATS JetStream to Parquet files.
+//! The `archiver` binary: writes device scans from NATS JetStream to Parquet files.
 //!
-//! For every LabJack read, the streamer publishes one FlatBuffer `Scan` per channel to
-//! the local NATS JetStream. The archiver reads the same dashboard configuration as the
-//! streamer (from KV bucket `avenabox` by default), attaches one durable pull consumer
-//! per enabled channel, rebuilds each sample's timestamp from the scan header, and writes the
-//! samples to Parquet files under
-//! `<PARQUET_DIR>/asset<NNN>/<YYYY-MM-DD>/ch<NN>/part-<NNNN>.parquet`. Each file carries
-//! the channel's calibration as key-value metadata. The exporter later serves these files
-//! as CSV over NATS.
+//! The streamer (LabJack) and `vwire` (vibrating wire) publish one FlatBuffer `Scan`
+//! per channel to the local NATS JetStream. The archiver reads the same device
+//! configuration they do, attaches one durable pull consumer per enabled channel,
+//! rebuilds each sample's timestamp from the scan header, and writes the samples to
+//! Parquet files under `<PARQUET_DIR>/asset<NNN>/<YYYY-MM-DD>/ch<NN>/part-<NNNN>.parquet`.
+//! Each file carries the channel's calibration as key-value metadata. The exporter later
+//! serves these files as CSV over NATS.
 //!
-//! At startup the archiver can mirror the configuration entry from a central NATS server
-//! into local KV, and it keeps mirroring updates in a background task. It then watches
-//! the local KV key and starts, stops or restarts channel writers as the configuration
+//! It follows the configuration from local KV (mirrored from a central server when one
+//! is set, see [`config::feed`]) and starts, stops or restarts channel writers as it
 //! changes. Ctrl-C closes every open file and acks its messages before the process exits.
 //!
 //! # Configuration
 //!
-//! * `NATS_SERVERS` - Comma-separated local NATS server URLs. Default:
-//!   `nats://127.0.0.1:4222`.
-//! * `NATS_CREDS_FILE` - Credentials file for the local NATS connection. Default:
-//!   `apt.creds`.
-//! * `JS_DOMAIN` - Optional JetStream domain for the local connection.
+//! * NATS and KV: as in the `config` module (`NATS_SERVERS`, `NATS_CREDS_FILE`,
+//!   `JS_DOMAIN`, `CFG_BUCKET`, `CFG_KEY`, `CENTRAL_*`).
 //! * `PARQUET_DIR` - Root directory for Parquet output. Default: `parquet`.
-//! * `CFG_BUCKET` - Local KV bucket holding the dashboard configuration. Default:
-//!   `avenabox`. Also the fallback for `CENTRAL_CFG_BUCKET`.
-//! * `CFG_KEY` - Local KV key holding the dashboard configuration. Default:
-//!   `labjackd.config.macbook`. Also the fallback for `CENTRAL_CFG_KEY`.
-//! * `CENTRAL_NATS_SERVERS` - Central NATS server URLs to mirror configuration from.
-//!   Central mirroring is off when neither this nor `CFG_NATS_SERVERS` is set.
-//! * `CFG_NATS_SERVERS` - Fallback for `CENTRAL_NATS_SERVERS`.
-//! * `CENTRAL_CFG_BUCKET` - Central KV bucket to mirror from. Default: `CFG_BUCKET`,
-//!   then `avenabox`.
-//! * `CENTRAL_CFG_KEY` - Central KV key to mirror from. Default: `CFG_KEY`, then
-//!   `unknown-site.macbook.unknown-source.config`.
-//! * `CENTRAL_JS_DOMAIN` - Optional JetStream domain on the central server. Falls back to
-//!   `CFG_JS_DOMAIN`.
-//! * `CENTRAL_NATS_CREDS_FILE` - Credentials file for the central server. Default: the
-//!   value used for `NATS_CREDS_FILE`.
 //! * `ARCHIVER_STATE_DIR` - Directory for the replay-guard checkpoints. Default:
 //!   `<PARQUET_DIR>/.archiver-state`.
 //! * `ARCHIVER_REPLAY_GUARD` - `off` (or `0`, `false`, `no`) turns the replay guard off.
@@ -65,7 +45,7 @@
 //!   for example after the streamer stops, so its messages are acked promptly.
 //! * **Flush on request.** So that exports can include data up to the moment they are
 //!   asked for, the archiver answers core NATS requests on
-//!   `<root>.<site>.<box>.<source>.archive.flush` (see [`subjects::archive_flush_subject`]
+//!   `<root>.<site>.<box>.<source>.archive.flush` (see [`subjects::Source::flush`]
 //!   and the [`archive_flush`] module for the messages). Each requested channel waits
 //!   up to [`FLUSH_CATCH_UP`] for a sample at or after the requested time, closes its
 //!   open file exactly as a rotation does, and reports the newest sample time it has
@@ -85,13 +65,7 @@
 //!   consumer with the old filter is left alone and a consumer named after the new
 //!   subject is used (see [`filtered_consumer_name`]).
 
-use async_nats;
-use async_nats::ConnectOptions;
-use async_nats::jetstream::{
-    self,
-    consumer::pull,
-    kv::{self, Operation},
-};
+use async_nats::jetstream::{self, consumer::pull};
 use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::StreamExt;
 use parquet::{
@@ -111,6 +85,7 @@ use tokio::time::Duration;
 mod archive_flush;
 mod archive_format;
 mod calibration;
+mod config;
 mod nats_config;
 mod replay_guard;
 mod subjects;
@@ -125,468 +100,11 @@ use sample_data_generated::sampler;
 use archive_flush::{ChannelFlushReport, FlushOutcome, FlushReply, FlushRequest};
 use archive_format::{SAMPLE_SCHEMA, writer_properties_for_calibration};
 use calibration::CalibrationSpec;
+use config::{DeviceConfig, env_nonempty};
 use replay_guard::ReplayGuard;
-use serde::{Deserialize, Serialize};
 
 /// Error type used by the archiver for fallible async setup and IO paths.
 type DynError = Box<dyn std::error::Error + Send + Sync>;
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
-/// Raw top-level dashboard configuration loaded from NATS KV.
-///
-/// This is the JSON shape the dashboard writes. [`sample_config_from_nested`] turns it
-/// into the archiver's [`SampleConfig`].
-struct NestedConfig {
-    /// LabJack device name; used as the source ID when `source_id` is absent.
-    labjack_name: String,
-    /// Asset number; names the `asset<NNN>` output directory.
-    asset_number: u32,
-    /// Maximum channel count from the dashboard. Parsed but not used by the archiver.
-    max_channels: u32,
-    /// Site identifier used in the structured subject namespace.
-    #[serde(default)]
-    site_id: Option<String>,
-    /// Box identifier used in the subject and the durable consumer name.
-    #[serde(default)]
-    box_id: Option<String>,
-    /// Source type used in the durable consumer name (`labjack` when absent).
-    #[serde(default)]
-    source_type: Option<String>,
-    /// Source identifier used in the subject and the durable consumer name.
-    #[serde(default)]
-    source_id: Option<String>,
-    /// Subject root, for example `avenabox` or `avenars`.
-    nats_subject: String,
-    /// Name of the JetStream stream holding the channel subjects.
-    nats_stream: String,
-    /// Length of one file rotation window, in seconds.
-    rotate_secs: u64,
-    /// Nested sensor settings section.
-    sensor_settings: SensorConfig,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
-/// Raw sensor settings section from the dashboard configuration.
-///
-/// The archiver uses the enabled channel list and the calibration map from this section.
-/// It copies the sampling fields into [`SampleConfig`] and ignores the rest. The serde
-/// aliases accept the older names `scan_rate` and `sampling_rate`.
-struct SensorConfig {
-    /// Scans per LabJack stream read (older name `scan_rate`).
-    #[serde(rename = "scans_per_read", alias = "scan_rate")]
-    scans_per_read: i32,
-    /// Requested scan rate in Hz (older name `sampling_rate`).
-    #[serde(rename = "scan_rate_hz", alias = "sampling_rate")]
-    scan_rate_hz: f64,
-    /// Channels to archive; one consumer and writer task is started per entry.
-    channels_enabled: Vec<u8>,
-    /// Gain setting. Parsed but not used by the archiver.
-    gains: i32,
-    /// Per-channel data formats. Parsed but not used by the archiver.
-    data_formats: Vec<String>,
-    /// Per-channel measurement units. Parsed but not used by the archiver.
-    measurement_units: Vec<String>,
-    /// Streamer on/off switch. Parsed but not used by the archiver.
-    labjack_on_off: bool,
-    /// Calibrations keyed by channel number as a string, for example `"8"`.
-    calibrations: Option<HashMap<String, CalibrationSpec>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-/// Normalized archiver configuration used to manage channel loggers.
-///
-/// This shape combines stream identity, channel list, rotation cadence, and
-/// parsed per-channel calibrations. `main` compares each channel's derived subject,
-/// consumer name, stream, asset and `rotate_secs` against the running writer to decide
-/// whether to restart it.
-struct SampleConfig {
-    /// Scans per LabJack stream read. Not used by the archiver.
-    scans_per_read: i32,
-    /// Requested scan rate in Hz. Not used by the archiver.
-    scan_rate_hz: f64,
-    /// Channels to archive.
-    channels: Vec<u8>,
-    /// Asset number; names the `asset<NNN>` output directory.
-    asset_number: u32,
-    /// LabJack device name; fallback source ID for subjects and consumer names.
-    labjack_name: String,
-    /// Site identifier for the subject namespace.
-    site_id: Option<String>,
-    /// Box identifier for the subject namespace and consumer names.
-    box_id: Option<String>,
-    /// Source type for consumer names.
-    source_type: Option<String>,
-    /// Source identifier for the subject namespace and consumer names.
-    source_id: Option<String>,
-    /// Subject root, for example `avenabox` or `avenars`.
-    nats_subject: String,
-    /// JetStream stream that holds the channel subjects.
-    nats_stream: String,
-    /// Length of one file rotation window, in seconds.
-    rotate_secs: u64,
-    /// Calibration per channel; channels without an entry use the default spec.
-    calibrations: HashMap<u8, CalibrationSpec>,
-}
-
-impl From<(SensorConfig, &SampleConfig)> for SampleConfig {
-    /// Replaces the sensor settings of a config while keeping its identity fields.
-    ///
-    /// Channels, sampling fields and calibrations come from the new sensor section.
-    /// Asset, names, subject, stream and `rotate_secs` are copied from `base`.
-    ///
-    /// # Arguments
-    ///
-    /// * `raw` - New sensor settings section.
-    /// * `base` - Existing config whose identity fields are kept.
-    fn from((raw, base): (SensorConfig, &SampleConfig)) -> Self {
-        let calibrations = parse_calibrations(&raw);
-        SampleConfig {
-            scans_per_read: raw.scans_per_read,
-            scan_rate_hz: raw.scan_rate_hz,
-            channels: raw.channels_enabled,
-            asset_number: base.asset_number,
-            labjack_name: base.labjack_name.clone(),
-            site_id: base.site_id.clone(),
-            box_id: base.box_id.clone(),
-            source_type: base.source_type.clone(),
-            source_id: base.source_id.clone(),
-            nats_subject: base.nats_subject.clone(),
-            nats_stream: base.nats_stream.clone(),
-            rotate_secs: base.rotate_secs,
-            calibrations,
-        }
-    }
-}
-
-/// Parses dashboard calibration map keys into numeric LabJack channels.
-///
-/// Invalid channel keys are ignored after logging because one malformed
-/// calibration entry should not prevent unrelated channels from being archived.
-///
-/// # Arguments
-///
-/// * `raw` - Sensor settings whose `calibrations` map is read.
-///
-/// # Returns
-///
-/// Calibrations keyed by channel number. Empty when the section has no
-/// `calibrations` map.
-fn parse_calibrations(raw: &SensorConfig) -> HashMap<u8, CalibrationSpec> {
-    let mut out = HashMap::new();
-    let Some(calibrations) = raw.calibrations.as_ref() else {
-        return out;
-    };
-    for (key, spec) in calibrations {
-        match key.parse::<u8>() {
-            Ok(ch) => {
-                out.insert(ch, spec.clone());
-            }
-            Err(_) => {
-                eprintln!("[logger] Invalid calibration channel key '{key}', expected u8.");
-            }
-        }
-    }
-    out
-}
-
-/// Converts the nested dashboard configuration into archiver runtime config.
-///
-/// Calibration keys are parsed with [`parse_calibrations`]; `max_channels` and the
-/// unused sensor fields are dropped.
-///
-/// # Arguments
-///
-/// * `nested` - Configuration as deserialized from the KV entry.
-fn sample_config_from_nested(nested: NestedConfig) -> SampleConfig {
-    let calibrations = parse_calibrations(&nested.sensor_settings);
-    let raw = nested.sensor_settings;
-    SampleConfig {
-        scans_per_read: raw.scans_per_read,
-        scan_rate_hz: raw.scan_rate_hz,
-        channels: raw.channels_enabled,
-        asset_number: nested.asset_number,
-        labjack_name: nested.labjack_name,
-        site_id: nested.site_id,
-        box_id: nested.box_id,
-        source_type: nested.source_type,
-        source_id: nested.source_id,
-        nats_subject: nested.nats_subject,
-        nats_stream: nested.nats_stream,
-        rotate_secs: nested.rotate_secs,
-        calibrations,
-    }
-}
-
-/// Returns a trimmed environment variable value when it is set and non-empty.
-///
-/// # Arguments
-///
-/// * `name` - Environment variable name.
-///
-/// # Returns
-///
-/// `None` when the variable is unset, not valid Unicode, or only whitespace.
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-#[derive(Debug, Clone)]
-/// Connection and key details for mirroring dashboard config from central NATS.
-struct CentralKvSyncConfig {
-    /// Central NATS server addresses.
-    servers: Vec<async_nats::ServerAddr>,
-    /// Credentials file for the central connection.
-    creds_path: String,
-    /// Central KV bucket holding the configuration.
-    bucket: String,
-    /// Central KV key holding the configuration.
-    key: String,
-    /// Optional JetStream domain on the central server.
-    domain: Option<String>,
-}
-
-/// Builds optional central KV mirroring settings from environment variables.
-///
-/// Reads `CENTRAL_NATS_SERVERS` (or `CFG_NATS_SERVERS`), `CENTRAL_CFG_BUCKET` (or
-/// `CFG_BUCKET`, default `avenabox`), `CENTRAL_CFG_KEY` (or `CFG_KEY`, default
-/// `unknown-site.macbook.unknown-source.config`), `CENTRAL_JS_DOMAIN` (or
-/// `CFG_JS_DOMAIN`) and `CENTRAL_NATS_CREDS_FILE`.
-///
-/// # Arguments
-///
-/// * `creds_path` - Local credentials file, used when `CENTRAL_NATS_CREDS_FILE` is unset.
-///
-/// # Returns
-///
-/// `None` when no central server list is configured, which turns mirroring off.
-///
-/// # Errors
-///
-/// Returns an error if the server list contains an entry that is not a valid NATS
-/// server address, or no usable entry at all.
-fn central_kv_sync_config_from_env(
-    creds_path: &str,
-) -> Result<Option<CentralKvSyncConfig>, DynError> {
-    let Some(raw_servers) =
-        env_nonempty("CENTRAL_NATS_SERVERS").or_else(|| env_nonempty("CFG_NATS_SERVERS"))
-    else {
-        return Ok(None);
-    };
-
-    let servers = nats_config::servers_from_env_var("CENTRAL_NATS_SERVERS", &raw_servers)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let bucket = env_nonempty("CENTRAL_CFG_BUCKET")
-        .or_else(|| env_nonempty("CFG_BUCKET"))
-        .unwrap_or_else(|| "avenabox".to_string());
-    let key = env_nonempty("CENTRAL_CFG_KEY")
-        .or_else(|| env_nonempty("CFG_KEY"))
-        .unwrap_or_else(|| "unknown-site.macbook.unknown-source.config".to_string());
-    let domain = env_nonempty("CENTRAL_JS_DOMAIN").or_else(|| env_nonempty("CFG_JS_DOMAIN"));
-    let creds_path =
-        env_nonempty("CENTRAL_NATS_CREDS_FILE").unwrap_or_else(|| creds_path.to_string());
-
-    Ok(Some(CentralKvSyncConfig {
-        servers,
-        creds_path,
-        bucket,
-        key,
-        domain,
-    }))
-}
-
-/// Connects to NATS with a credentials file and explicit server list.
-///
-/// # Arguments
-///
-/// * `servers` - Server addresses to connect to.
-/// * `creds_path` - Path of the NATS credentials file.
-///
-/// # Errors
-///
-/// Returns an error if the credentials file cannot be loaded or the connection fails.
-async fn connect_nats_with_creds(
-    servers: Vec<async_nats::ServerAddr>,
-    creds_path: String,
-) -> Result<async_nats::Client, DynError> {
-    let opts = ConnectOptions::with_credentials_file(creds_path).await?;
-    Ok(opts.connect(servers).await?)
-}
-
-/// Opens or creates the KV bucket that contains dashboard configuration.
-///
-/// If opening the bucket fails for any reason, the function tries to create it with a
-/// history of 5 revisions per key.
-///
-/// # Arguments
-///
-/// * `js` - JetStream context of the server that holds the bucket.
-/// * `bucket` - Bucket name, for example `avenabox`.
-///
-/// # Errors
-///
-/// Returns an error if the bucket cannot be opened and creating it also fails.
-async fn ensure_kv_bucket(js: &jetstream::Context, bucket: &str) -> Result<kv::Store, DynError> {
-    if let Ok(store) = js.get_key_value(bucket).await {
-        return Ok(store);
-    }
-    Ok(js
-        .create_key_value(kv::Config {
-            bucket: bucket.to_string(),
-            history: 5,
-            ..Default::default()
-        })
-        .await?)
-}
-
-/// Copies the configured central KV entry into local KV during startup.
-///
-/// The remote payload is deserialized before writing locally so invalid central
-/// configuration does not replace the local copy. The local key is written only when
-/// its value differs from the central one. The central bucket is created if it does not
-/// exist (through [`ensure_kv_bucket`]).
-///
-/// # Arguments
-///
-/// * `sync_cfg` - Central server, credentials, bucket and key.
-/// * `local_store` - Local KV bucket to write into.
-/// * `local_key` - Local key to write.
-///
-/// # Errors
-///
-/// Returns an error if connecting to the central server or opening its bucket fails, if
-/// the central key does not exist, if its value is not a valid [`NestedConfig`], or if
-/// reading or writing the local key fails.
-async fn mirror_central_kv_once(
-    sync_cfg: &CentralKvSyncConfig,
-    local_store: &kv::Store,
-    local_key: &str,
-) -> Result<(), DynError> {
-    let client =
-        connect_nats_with_creds(sync_cfg.servers.clone(), sync_cfg.creds_path.clone()).await?;
-    let remote_js = nats_config::jetstream_context_for_domain(client, sync_cfg.domain.as_deref());
-    let remote_store = ensure_kv_bucket(&remote_js, &sync_cfg.bucket).await?;
-    let remote_entry = remote_store
-        .entry(sync_cfg.key.as_str())
-        .await?
-        .ok_or_else(|| format!("central KV key '{}' not found", sync_cfg.key))?;
-    serde_json::from_slice::<NestedConfig>(&remote_entry.value)?;
-    let should_put = match local_store.entry(local_key).await? {
-        Some(local_entry) => local_entry.value.as_ref() != remote_entry.value.as_ref(),
-        None => true,
-    };
-    if should_put {
-        local_store
-            .put(local_key, remote_entry.value.clone())
-            .await?;
-        println!(
-            "[logger] Mirrored central KV '{}:{}' into local '{}'",
-            sync_cfg.bucket, sync_cfg.key, local_key
-        );
-    }
-    Ok(())
-}
-
-/// Continuously mirrors central KV updates into the local configuration bucket.
-///
-/// This task reconnects after setup or watch failures and only writes updates
-/// that parse as a valid dashboard configuration. Each retry waits 5 seconds. Delete and
-/// purge events are logged and ignored, and a value equal to the local one is not
-/// rewritten. The function never returns; `main` runs it with `tokio::spawn`.
-///
-/// # Arguments
-///
-/// * `sync_cfg` - Central server, credentials, bucket and key.
-/// * `local_store` - Local KV bucket to write into.
-/// * `local_key` - Local key to write.
-async fn run_central_kv_sync(
-    sync_cfg: CentralKvSyncConfig,
-    local_store: kv::Store,
-    local_key: String,
-) {
-    loop {
-        let client =
-            match connect_nats_with_creds(sync_cfg.servers.clone(), sync_cfg.creds_path.clone())
-                .await
-            {
-                Ok(client) => client,
-                Err(err) => {
-                    let err = err.to_string();
-                    eprintln!("[logger] Central KV connect failed: {err}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-        let remote_js =
-            nats_config::jetstream_context_for_domain(client, sync_cfg.domain.as_deref());
-        let remote_store = match ensure_kv_bucket(&remote_js, &sync_cfg.bucket).await {
-            Ok(store) => store,
-            Err(err) => {
-                let err = err.to_string();
-                eprintln!("[logger] Central KV bucket setup failed: {err}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-        let mut watch = match remote_store.watch(sync_cfg.key.as_str()).await {
-            Ok(watch) => watch,
-            Err(err) => {
-                let err = err.to_string();
-                eprintln!("[logger] Central KV watch setup failed: {err}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-
-        println!(
-            "[logger] Watching central KV '{}:{}' for local key '{}'",
-            sync_cfg.bucket, sync_cfg.key, local_key
-        );
-        while let Some(event) = watch.next().await {
-            match event {
-                Ok(entry) if entry.operation == Operation::Put => {
-                    if let Err(err) = serde_json::from_slice::<NestedConfig>(&entry.value) {
-                        eprintln!("[logger] Ignoring invalid central KV update: {err}");
-                        continue;
-                    }
-                    match local_store.entry(local_key.as_str()).await {
-                        Ok(Some(local_entry))
-                            if local_entry.value.as_ref() == entry.value.as_ref() => {}
-                        Ok(_) => {
-                            if let Err(err) = local_store
-                                .put(local_key.as_str(), entry.value.clone())
-                                .await
-                            {
-                                eprintln!("[logger] Failed to mirror central KV update: {err}");
-                            } else {
-                                println!(
-                                    "[logger] Mirrored central KV rev {} into local KV",
-                                    entry.revision
-                                );
-                            }
-                        }
-                        Err(err) => eprintln!("[logger] Failed to inspect local KV key: {err}"),
-                    }
-                }
-                Ok(entry) => {
-                    eprintln!(
-                        "[logger] Ignoring central KV {:?} for '{}'",
-                        entry.operation, entry.key
-                    );
-                }
-                Err(err) => {
-                    eprintln!("[logger] Central KV watch error: {err}");
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-}
 
 #[allow(dead_code)]
 /// Buffered writer for one channel's Parquet file.
@@ -1165,73 +683,24 @@ fn next_file_index(parquet_root: &Path, asset: u32, channel: u8, date: NaiveDate
     max_idx + 1
 }
 
-/// Converts source identity text into a durable consumer-name token.
-///
-/// ASCII letters and digits are lowercased and kept, as are `-` and `_`. Whitespace,
-/// `.` and `/` become `-`. Every other character is dropped. Leading and trailing `-`
-/// are trimmed.
-///
-/// # Arguments
-///
-/// * `raw` - Identity text such as a box ID or source ID.
-///
-/// # Returns
-///
-/// The token, or `unknown` if nothing is left.
-///
-/// # Examples
-///
-/// ```text
-/// sanitize_consumer_token("MU1 Box.A") == "mu1-box-a"
-/// sanitize_consumer_token(" ..! ")     == "unknown"
-/// ```
-fn sanitize_consumer_token(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-        } else if ch.is_whitespace() || ch == '.' || ch == '/' {
-            out.push('-');
-        }
-    }
-
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    }
-}
-
 /// Builds the durable JetStream consumer name for one archived channel.
 ///
-/// The name is `archiver-<box>-<source_type>-<source_id>-<channel>-current`, with each
-/// part passed through [`sanitize_consumer_token`]. Missing values default to
-/// `unknown-box`, `labjack` and the LabJack name. The channel number is not
-/// zero-padded.
-///
-/// # Arguments
-///
-/// * `cfg` - Archiver config supplying the identity fields.
-/// * `channel` - LabJack channel number.
-///
-/// # Examples
+/// `archiver-<box>-<source_type>-<source>-<channel>-current`, each part sanitized
+/// like a subject token; missing values are `unknown-box`, `labjack` and the device
+/// name. The channel number is not zero-padded, and the names match those of earlier
+/// versions so an upgrade resumes the same consumers.
 ///
 /// ```text
 /// box_id = "box-01", source_type = None, source_id = "MU1", channel = 8
 ///   -> "archiver-box-01-labjack-mu1-8-current"
 /// ```
-fn archiver_consumer_name(cfg: &SampleConfig, channel: u8) -> String {
+fn archiver_consumer_name(cfg: &DeviceConfig, channel: u8) -> String {
+    let token = subjects::sanitize_token;
     format!(
-        "archiver-{}-{}-{}-{}-current",
-        sanitize_consumer_token(cfg.box_id.as_deref().unwrap_or("unknown-box")),
-        sanitize_consumer_token(cfg.source_type.as_deref().unwrap_or("labjack")),
-        sanitize_consumer_token(
-            cfg.source_id
-                .as_deref()
-                .unwrap_or(cfg.labjack_name.as_str())
-        ),
-        channel
+        "archiver-{}-{}-{}-{channel}-current",
+        token(cfg.box_id.as_deref().unwrap_or("unknown-box")),
+        token(cfg.source_type.as_deref().unwrap_or("labjack")),
+        token(cfg.source_id.as_deref().unwrap_or(cfg.labjack_name.as_str())),
     )
 }
 
@@ -1658,7 +1127,7 @@ async fn gather_flush(
 /// A future that yields the reply to send.
 fn start_flush(
     payload: &[u8],
-    cfg: &SampleConfig,
+    cfg: &DeviceConfig,
     active: &HashMap<u8, ChannelLogger>,
 ) -> impl std::future::Future<Output = FlushReply> + Send + 'static {
     let asset = cfg.asset_number;
@@ -1675,7 +1144,7 @@ fn start_flush(
     let (writers, until_ns) = match request {
         Ok(req) if refused.is_none() => {
             let channels = if req.channels.is_empty() {
-                cfg.channels.clone()
+                cfg.sensor_settings.channels_enabled.clone()
             } else {
                 req.channels
             };
@@ -1699,20 +1168,6 @@ fn start_flush(
             None => gather_flush(asset, writers, until_ns, FLUSH_REPLY_TIMEOUT).await,
         }
     }
-}
-
-/// Builds the flush request subject for a configuration (see
-/// [`subjects::archive_flush_subject`]).
-fn flush_subject(cfg: &SampleConfig) -> String {
-    subjects::archive_flush_subject(
-        &cfg.nats_subject,
-        Some(cfg.asset_number),
-        cfg.site_id.as_deref(),
-        cfg.box_id.as_deref(),
-        Some(&cfg.labjack_name),
-        cfg.source_type.as_deref(),
-        cfg.source_id.as_deref(),
-    )
 }
 
 /// Subscribes to a flush subject, logging instead of failing.
@@ -2413,49 +1868,111 @@ fn timestamp_ns_to_utc_date(timestamp_unix_ns: i64) -> NaiveDate {
     DateTime::<Utc>::from_timestamp_nanos(timestamp_unix_ns).date_naive()
 }
 
-#[tokio::main]
-/// Starts the archiver service and reacts to configuration updates.
+/// Starts, stops and restarts channel writers so they match `cfg`.
 ///
-/// Startup, in order:
+/// A writer is stopped when its channel is no longer enabled, when its task has
+/// ended, or when its subject, stream, consumer, asset or rotation changed; it is
+/// then started again if its channel is still enabled. A calibration-only change is
+/// sent to the running writer. Stops run concurrently, then starts run concurrently.
+/// A writer that fails to start is logged and retried on the next call.
+async fn reconcile(
+    cfg: &DeviceConfig,
+    active: &mut HashMap<u8, ChannelLogger>,
+    js: &jetstream::Context,
+    parquet_root: &Path,
+    state_dir: &Option<PathBuf>,
+) {
+    let source = cfg.source();
+    let wanted: HashMap<u8, (String, String)> = cfg
+        .sensor_settings
+        .channels_enabled
+        .iter()
+        .map(|&ch| (ch, (source.live(ch), archiver_consumer_name(cfg, ch))))
+        .collect();
+
+    let stale: Vec<u8> = active
+        .iter()
+        .filter(|(ch, logger)| match wanted.get(ch) {
+            None => true,
+            Some((subject, consumer)) => {
+                logger.handle.is_finished()
+                    || logger.subject != *subject
+                    || logger.consumer_name != *consumer
+                    || logger.stream_name != cfg.nats_stream
+                    || logger.asset != cfg.asset_number
+                    || logger.rotate_secs != cfg.rotate_secs
+            }
+        })
+        .map(|(ch, _)| *ch)
+        .collect();
+    let stops = stale.into_iter().filter_map(|ch| {
+        let logger = active.remove(&ch)?;
+        let why = if !wanted.contains_key(&ch) {
+            "removed"
+        } else if logger.handle.is_finished() {
+            "ended; restarting"
+        } else {
+            "changed; restarting"
+        };
+        println!("[logger] Channel {ch:02} writer {why}");
+        Some(logger.stop())
+    });
+    futures_util::future::join_all(stops).await;
+
+    for (ch, logger) in active.iter_mut() {
+        let calibration = cfg.calibration(*ch);
+        // A failed send means the task ended; the next call restarts it.
+        if logger.calibration != calibration && logger.calibration_tx.send(calibration.clone()).is_ok() {
+            logger.calibration = calibration;
+        }
+    }
+
+    let starts = wanted
+        .iter()
+        .filter(|(ch, _)| !active.contains_key(ch))
+        .map(|(&ch, (subject, consumer))| {
+            let started = spawn_channel_logger(
+                js.clone(),
+                cfg.nats_stream.clone(),
+                consumer.clone(),
+                subject.clone(),
+                cfg.asset_number,
+                ch,
+                cfg.rotate_secs,
+                cfg.calibration(ch),
+                parquet_root.to_path_buf(),
+                state_dir.clone(),
+                FlushPolicy::default(),
+            );
+            async move { (ch, started.await) }
+        });
+    for (ch, started) in futures_util::future::join_all(starts).await {
+        match started {
+            Ok(logger) => {
+                active.insert(ch, logger);
+            }
+            Err(err) => eprintln!("[logger] Channel {ch:02} writer cannot start: {err}"),
+        }
+    }
+}
+
+/// Runs the archiver until Ctrl-C.
 ///
-/// 1. Quarantines unfinished files under `PARQUET_DIR` (see
-///    [`quarantine_incomplete_files`]).
-/// 2. Connects to local NATS with `NATS_CREDS_FILE` and opens (or creates) the config KV
-///    bucket.
-/// 3. If central mirroring is configured, copies the central config once (a failure is
-///    logged, not fatal) and later starts [`run_central_kv_sync`] in the background.
-/// 4. Loads the config from `CFG_KEY` and starts one writer per enabled channel with
-///    [`spawn_channel_logger`].
-///
-/// It then loops until Ctrl-C or the end of the KV watch:
-///
-/// * Every 5 seconds it restarts any channel whose writer task has finished or is
-///   missing (for example after a consumer error or a failed start).
-/// * On a KV put it parses the new config (invalid values are logged and ignored),
-///   stops writers for removed channels, restarts writers whose subject, stream,
-///   consumer name, asset or `rotate_secs` changed, sends calibration-only changes to
-///   the running writer, and starts writers for new channels. Delete and purge events
-///   are ignored.
-///
-/// On exit it stops every writer, which closes its file and acks its messages.
+/// Quarantines unfinished files under `PARQUET_DIR`, connects to local NATS, starts
+/// the config feed (see the `config` module) and keeps the channel writers matching
+/// the config with [`reconcile`]: on every config change and every 5 seconds, which
+/// restarts writers whose task ended. It answers flush requests on the source's flush
+/// subject. On exit every writer closes its file and acks its messages.
 ///
 /// # Errors
 ///
-/// Returns an error if `NATS_SERVERS` is invalid, if quarantining fails, if the
-/// credentials cannot be loaded or the NATS connection fails, if the KV bucket cannot
-/// be opened or created, if the central server list is invalid, if the config key is
-/// missing or does not parse, if the KV watch cannot be started, if any initial channel
-/// writer fails to start, or if listening for Ctrl-C fails.
+/// Quarantining fails, or the NATS connection, config bucket or first config is unusable.
+#[tokio::main]
 async fn main() -> Result<(), DynError> {
-    let servers = nats_config::servers_from_env()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let parquet_root =
         PathBuf::from(std::env::var("PARQUET_DIR").unwrap_or_else(|_| "parquet".into()));
     for path in quarantine_incomplete_files(&parquet_root)? {
-        eprintln!(
-            "[logger] Quarantined unfinished Parquet writer file: {}",
-            path.display()
-        );
+        eprintln!("[logger] Quarantined unfinished Parquet writer file: {}", path.display());
     }
     let state_dir = replay_state_dir_from_env(&parquet_root);
     match &state_dir {
@@ -2463,88 +1980,24 @@ async fn main() -> Result<(), DynError> {
         None => println!("[logger] Replay guard is off (ARCHIVER_REPLAY_GUARD)"),
     }
 
-    let creds_path = std::env::var("NATS_CREDS_FILE").unwrap_or_else(|_| "apt.creds".into());
-    let sample_opts = ConnectOptions::with_credentials_file(creds_path.clone())
-        .await
-        .map_err(|e| format!("Failed to load creds: {}", e))?;
+    let (client, js) = config::connect_local().await?;
+    println!("[logger] Connected to local NATS");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut configs = config::feed(&js, shutdown_rx).await?;
+    let mut cfg = configs.borrow_and_update().clone();
 
-    let nc = sample_opts
-        .connect(servers)
-        .await
-        .map_err(|e| format!("NATS connect failed: {}", e))?;
-
-    println!("Connected to sample NATS via creds!");
-    let client = nc.clone();
-    let js = nats_config::jetstream_context(nc);
-
-    // Load the config from local KV, mirroring it from central NATS first if configured.
-    let bucket = std::env::var("CFG_BUCKET").unwrap_or_else(|_| "avenabox".into());
-    let key = std::env::var("CFG_KEY").unwrap_or_else(|_| "labjackd.config.macbook".into());
-    let store = ensure_kv_bucket(&js, bucket.as_str()).await?;
-    let central_sync_cfg = central_kv_sync_config_from_env(&creds_path)?;
-    if let Some(sync_cfg) = central_sync_cfg.as_ref() {
-        if let Err(err) = mirror_central_kv_once(sync_cfg, &store, &key).await {
-            eprintln!("[logger] Initial central-to-local KV mirror failed: {err}");
-        }
-    }
-    let entry = store.entry(key.as_str()).await?.ok_or("KV key not found")?;
-
-    let nested = serde_json::from_slice::<NestedConfig>(&entry.value)?;
-    let mut cfg: SampleConfig = sample_config_from_nested(nested);
-
-    println!("[logger] Loaded config: {:?}", cfg);
-
-    // Create channel loggers and watch KV changes in the main task so
-    // shutdown can wait for every active Parquet writer to close.
-    let mut watch = store.watch(key.as_str()).await?;
     let mut active: HashMap<u8, ChannelLogger> = HashMap::new();
-    if let Some(sync_cfg) = central_sync_cfg {
-        tokio::spawn(run_central_kv_sync(sync_cfg, store.clone(), key.clone()));
-    }
+    reconcile(&cfg, &mut active, &js, &parquet_root, &state_dir).await;
+    let mut flush_subject = cfg.source().flush();
+    let mut flush_sub = subscribe_flush(&client, &flush_subject).await;
 
-    // initial subscriptions
-    for ch in &cfg.channels {
-        let subject = subjects::live_labjack_channel_subject(
-            &cfg.nats_subject,
-            cfg.asset_number,
-            *ch,
-            cfg.site_id.as_deref(),
-            cfg.box_id.as_deref(),
-            Some(&cfg.labjack_name),
-            cfg.source_type.as_deref(),
-            cfg.source_id.as_deref(),
-        );
-        let calibration = cfg.calibrations.get(ch).cloned().unwrap_or_default();
-        let consumer_name = archiver_consumer_name(&cfg, *ch);
-        let h = spawn_channel_logger(
-            js.clone(),
-            cfg.nats_stream.clone(),
-            consumer_name,
-            subject,
-            cfg.asset_number,
-            *ch,
-            cfg.rotate_secs,
-            calibration,
-            parquet_root.clone(),
-            state_dir.clone(),
-            FlushPolicy::default(),
-        )
-        .await?;
-        active.insert(*ch, h);
-    }
-
-    let mut flush_subject_name = flush_subject(&cfg);
-    let mut flush_sub = subscribe_flush(&client, &flush_subject_name).await;
-
-    println!("[logger] Watching KV for config changes...");
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     let mut health_check = tokio::time::interval(Duration::from_secs(5));
-    // Skip the immediate first tick; initial channel setup just completed.
     health_check.tick().await;
 
     loop {
-        let entry = tokio::select! {
+        tokio::select! {
             signal = &mut shutdown => {
                 signal?;
                 println!("[logger] Shutdown signal received.");
@@ -2558,7 +2011,7 @@ async fn main() -> Result<(), DynError> {
             } => {
                 let Some(request) = request else {
                     eprintln!("[logger] Flush subscription ended; resubscribing.");
-                    flush_sub = subscribe_flush(&client, &flush_subject_name).await;
+                    flush_sub = subscribe_flush(&client, &flush_subject).await;
                     continue;
                 };
                 let Some(reply_to) = request.reply.clone() else {
@@ -2578,199 +2031,32 @@ async fn main() -> Result<(), DynError> {
                         Err(err) => eprintln!("[logger] Failed to encode flush reply: {err}"),
                     }
                 });
-                continue;
             }
-            event = watch.next() => {
-                match event {
-                    Some(Ok(entry)) => entry,
-                    Some(Err(err)) => {
-                        eprintln!("[logger] KV watch error: {err}");
-                        continue;
+            changed = configs.changed() => {
+                if changed.is_err() {
+                    eprintln!("[logger] Config feed ended; shutting down writers.");
+                    break;
+                }
+                cfg = configs.borrow_and_update().clone();
+                reconcile(&cfg, &mut active, &js, &parquet_root, &state_dir).await;
+                let subject = cfg.source().flush();
+                if subject != flush_subject {
+                    if let Some(mut old) = flush_sub.take() {
+                        let _ = old.unsubscribe().await;
                     }
-                    None => {
-                        eprintln!("[logger] KV watch ended; shutting down writers.");
-                        break;
-                    }
+                    flush_subject = subject;
+                    flush_sub = subscribe_flush(&client, &flush_subject).await;
                 }
             }
             _ = health_check.tick() => {
-                let restart_channels: Vec<u8> = cfg
-                    .channels
-                    .iter()
-                    .copied()
-                    .filter(|channel| {
-                        active
-                            .get(channel)
-                            .map(|logger| logger.handle.is_finished())
-                            .unwrap_or(true)
-                    })
-                    .collect();
-
-                for channel in restart_channels {
-                    if let Some(logger) = active.remove(&channel) {
-                        eprintln!(
-                            "[logger] Channel {channel:02} writer ended; restarting it."
-                        );
-                        logger.stop().await;
-                    } else {
-                        eprintln!(
-                            "[logger] Channel {channel:02} writer is missing; starting it."
-                        );
-                    }
-
-                    let subject = subjects::live_labjack_channel_subject(
-                        &cfg.nats_subject,
-                        cfg.asset_number,
-                        channel,
-                        cfg.site_id.as_deref(),
-                        cfg.box_id.as_deref(),
-                        Some(&cfg.labjack_name),
-                        cfg.source_type.as_deref(),
-                        cfg.source_id.as_deref(),
-                    );
-                    let consumer_name = archiver_consumer_name(&cfg, channel);
-                    let calibration = cfg
-                        .calibrations
-                        .get(&channel)
-                        .cloned()
-                        .unwrap_or_default();
-                    match spawn_channel_logger(
-                        js.clone(),
-                        cfg.nats_stream.clone(),
-                        consumer_name,
-                        subject,
-                        cfg.asset_number,
-                        channel,
-                        cfg.rotate_secs,
-                        calibration,
-                        parquet_root.clone(),
-                        state_dir.clone(),
-                        FlushPolicy::default(),
-                    )
-                    .await
-                    {
-                        Ok(logger) => {
-                            active.insert(channel, logger);
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[logger] Failed to restart channel {channel:02}: {err}"
-                            );
-                        }
-                    }
-                }
-                continue;
+                reconcile(&cfg, &mut active, &js, &parquet_root, &state_dir).await;
             }
-        };
-
-        if entry.operation != Operation::Put {
-            continue;
-        }
-        let new_cfg = match serde_json::from_slice::<NestedConfig>(&entry.value)
-            .map(sample_config_from_nested)
-        {
-            Ok(config) => config,
-            Err(err) => {
-                eprintln!("[logger] Ignoring invalid KV config update: {err}");
-                continue;
-            }
-        };
-        println!("[logger] KV config update detected: {:?}", new_cfg);
-
-        let removed_channels: Vec<u8> = active
-            .keys()
-            .copied()
-            .filter(|channel| !new_cfg.channels.contains(channel))
-            .collect();
-        for channel in removed_channels {
-            if let Some(logger) = active.remove(&channel) {
-                println!("[logger] Gracefully removing channel {channel}");
-                logger.stop().await;
-            }
-        }
-
-        for channel in &new_cfg.channels {
-            let subject = subjects::live_labjack_channel_subject(
-                &new_cfg.nats_subject,
-                new_cfg.asset_number,
-                *channel,
-                new_cfg.site_id.as_deref(),
-                new_cfg.box_id.as_deref(),
-                Some(&new_cfg.labjack_name),
-                new_cfg.source_type.as_deref(),
-                new_cfg.source_id.as_deref(),
-            );
-            let consumer_name = archiver_consumer_name(&new_cfg, *channel);
-            let calibration = new_cfg
-                .calibrations
-                .get(channel)
-                .cloned()
-                .unwrap_or_default();
-
-            let mut needs_respawn = !active.contains_key(channel);
-            if let Some(logger) = active.get_mut(channel) {
-                needs_respawn = logger.subject != subject
-                    || logger.stream_name != new_cfg.nats_stream
-                    || logger.consumer_name != consumer_name
-                    || logger.asset != new_cfg.asset_number
-                    || logger.rotate_secs != new_cfg.rotate_secs;
-                if logger.calibration != calibration && !needs_respawn {
-                    if logger.calibration_tx.send(calibration.clone()).is_ok() {
-                        logger.calibration = calibration.clone();
-                    } else {
-                        needs_respawn = true;
-                    }
-                }
-            }
-
-            if !needs_respawn {
-                continue;
-            }
-            if let Some(logger) = active.remove(channel) {
-                println!("[logger] Gracefully restarting channel {channel}");
-                logger.stop().await;
-            } else {
-                println!("[logger] Adding channel {channel}");
-            }
-
-            match spawn_channel_logger(
-                js.clone(),
-                new_cfg.nats_stream.clone(),
-                consumer_name,
-                subject,
-                new_cfg.asset_number,
-                *channel,
-                new_cfg.rotate_secs,
-                calibration,
-                parquet_root.clone(),
-                state_dir.clone(),
-                FlushPolicy::default(),
-            )
-            .await
-            {
-                Ok(logger) => {
-                    active.insert(*channel, logger);
-                }
-                Err(err) => {
-                    eprintln!("[logger] Failed to start channel {channel}: {err}");
-                }
-            }
-        }
-        cfg = new_cfg;
-        let subject = flush_subject(&cfg);
-        if subject != flush_subject_name {
-            if let Some(mut old) = flush_sub.take() {
-                let _ = old.unsubscribe().await;
-            }
-            flush_subject_name = subject;
-            flush_sub = subscribe_flush(&client, &flush_subject_name).await;
         }
     }
 
+    let _ = shutdown_tx.send(true);
     println!("[logger] Closing {} channel writer(s)...", active.len());
-    for (_, logger) in active {
-        logger.stop().await;
-    }
+    futures_util::future::join_all(active.into_values().map(ChannelLogger::stop)).await;
     println!("[logger] Shutdown complete.");
     Ok(())
 }
@@ -3766,14 +3052,13 @@ mod tests {
     /// a writer is reported as such.
     #[tokio::test]
     async fn flush_requests_are_validated() {
-        let nested: NestedConfig = serde_json::from_value(serde_json::json!({
+        let cfg = DeviceConfig::parse(br#"{
             "labjack_name": "lj", "asset_number": 1001, "max_channels": 14,
             "nats_subject": "avenars", "nats_stream": "s", "rotate_secs": 300,
             "sensor_settings": {"scans_per_read": 1, "scan_rate_hz": 1.0, "channels_enabled": [3, 4],
-                "gains": 1, "data_formats": [], "measurement_units": [], "labjack_on_off": true}
-        }))
+                "gains": 1, "labjack_on_off": true}
+        }"#)
         .unwrap();
-        let cfg = sample_config_from_nested(nested);
         let active = HashMap::new();
         let wrong = start_flush(br#"{"asset":7}"#, &cfg, &active).await;
         assert!(wrong.error.unwrap().contains("asset 1001"));
@@ -3793,7 +3078,7 @@ mod tests {
         );
         assert_eq!(reply.covered_until_ns, None);
         assert_eq!(
-            flush_subject(&cfg),
+            cfg.source().flush(),
             "avenars.unknown-site.unknown-box.lj.archive.flush"
         );
     }

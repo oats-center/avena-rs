@@ -8,11 +8,10 @@ import { FLOOR_DAMPING } from '../derive';
 import { ACCEPT_RESIDUAL, JUDGE_LOWPASS_HZ, MAINS_HZ } from '../dip-fit';
 import { describeFilters } from '../filter-settings';
 import { DESPIKE_WINDOW_MS, ELEVEN_NINE_HZ, MAX_FILLED_GAP_SAMPLES, TEMPLATE_MEMORY_S, TEN_HZ } from '../filters';
-import { channelsOf, type LabJackConfig } from '../labjack-config';
+import { channelsOf, inputName, inputSummary, rawUnit, type LabJackConfig } from '../labjack-config';
 import { correctionFloorHz, DEFLECTION_UNIT, geophoneResponse } from '../plot/quantity';
 import { channelName } from '../plot/units';
-import { inputRange, streamGain } from '../rate-limit';
-import { RAW_UNIT } from '../calibration';
+import { streamGain } from '../rate-limit';
 import {
     EVENT_AFTER_SECONDS,
     EVENT_BEFORE_SECONDS,
@@ -71,8 +70,8 @@ export function buildCalibrationInfo(input: CalibrationInfoInput): Record<string
         rate_hz: processed ? processed.rate.fs : sensor.scan_rate_hz,
         rate_configured_hz: sensor.scan_rate_hz,
         rate_measured_hz: processed?.rate.measuredHz ?? null,
-        gain: streamGain(sensor.gains),
-        input_range: inputRange(sensor.gains),
+        gain: sensor.vwire ? null : streamGain(sensor.gains),
+        input_range: inputSummary(sensor),
         time_range: { start: input.startIso, end: input.endIso },
         time_zone: input.timeZone,
         app: input.build,
@@ -81,14 +80,14 @@ export function buildCalibrationInfo(input: CalibrationInfoInput): Record<string
             const done = processed?.channels.find((channel) => channel.row.channel === row.channel);
             const geophone = geophoneResponse(row);
             return {
-                input: `AIN${row.channel}`,
+                input: inputName(sensor, row.channel),
                 channel: row.channel,
-                name: channelName(row),
+                name: channelName(row, sensor),
                 sensor_type: row.format,
-                // The configuration's calibration, applied here to the raw volts. The
+                // The configuration's calibration, applied here to the raw values. The
                 // exporter's `calibrated_value` column uses the one stored with the archive.
                 calibration: row.calibration,
-                unit: row.unit ?? row.calibration.unit ?? RAW_UNIT,
+                unit: row.unit ?? row.calibration.unit ?? rawUnit(sensor, row.channel),
                 filters: row.filters ?? null,
                 filters_applied: done?.plan?.active ? describeFilters(row.filters) : '',
                 filters_skipped: done?.plan?.skipped ?? [],

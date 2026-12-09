@@ -156,10 +156,13 @@ function valueTitle(channel: ProcessedChannel): string {
 
 /** Unit of a channel's processed values. */
 export function valueUnit(channel: ProcessedChannel): string {
-    return channel.row.unit ?? channel.row.calibration.unit ?? RAW_UNIT;
+    return channel.row.unit ?? channel.row.calibration.unit ?? channel.rawUnit ?? RAW_UNIT;
 }
 
-/** True when a channel's processed values differ from its raw volts. */
+/** Title of the chart of raw values in a unit. */
+const RAW_TITLES: Record<string, string> = { V: 'Voltage', Hz: 'Frequency', '°C': 'Temperature' };
+
+/** True when a channel's processed values differ from its raw values. */
 function hasValues(channel: ProcessedChannel): boolean {
     return channel.row.calibration.type !== 'identity' || channel.plan?.active === true;
 }
@@ -172,13 +175,17 @@ function plotsOf(
     maxPoints: number
 ): ReportPlot[] {
     const fs = processed.rate.fs;
-    const plots: ReportPlot[] = [{ title: 'Voltage', unit: RAW_UNIT, series: [] }];
+    const plots: ReportPlot[] = [];
     const deflection: ReportPlot = { title: 'Deflection', unit: DEFLECTION_UNIT, series: [] };
     processed.channels.forEach((channel, c) => {
         const window = windows[c];
         if (!window || window.hi <= window.lo) return;
         const times = channel.times.subarray(window.lo, window.hi);
-        plots[0].series.push({ c, ...decimate(times, channel.raw.subarray(window.lo, window.hi), originMs, fs, maxPoints) });
+        const rawUnit = channel.rawUnit ?? RAW_UNIT;
+        const rawTitle = RAW_TITLES[rawUnit] ?? 'Raw';
+        let raw = plots.find((entry) => entry.title === rawTitle && entry.unit === rawUnit);
+        if (!raw) plots.push((raw = { title: rawTitle, unit: rawUnit, series: [] }));
+        raw.series.push({ c, ...decimate(times, channel.raw.subarray(window.lo, window.hi), originMs, fs, maxPoints) });
         if (hasValues(channel)) {
             const title = valueTitle(channel);
             const unit = valueUnit(channel);
@@ -189,8 +196,9 @@ function plotsOf(
         if (window.deflection) deflection.series.push({ c, ...decimate(times, window.deflection, originMs, fs, maxPoints) });
     });
     if (deflection.series.length > 0) plots.push(deflection);
-    // Velocity right under the voltage, other units after it.
-    const rank = (plot: ReportPlot) => (plot.title === 'Voltage' ? 0 : plot.title === 'Velocity' ? 1 : plot.title === 'Deflection' ? 3 : 2);
+    // Raw values first, velocity right under them, other units after it.
+    const isRaw = (plot: ReportPlot) => Object.values(RAW_TITLES).includes(plot.title) || plot.title === 'Raw';
+    const rank = (plot: ReportPlot) => (isRaw(plot) ? 0 : plot.title === 'Velocity' ? 1 : plot.title === 'Deflection' ? 3 : 2);
     return plots.filter((plot) => plot.series.length > 0).sort((a, b) => rank(a) - rank(b));
 }
 

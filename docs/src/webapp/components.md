@@ -84,7 +84,7 @@ Besides `ScopePlot`, the plot page uses two components.
 ## DeviceSetup
 
 `src/lib/components/DeviceSetup.svelte` is the full-page screen for adding or
-editing one [LabJack configuration](../reference/kv-config.md). It edits a
+editing one [device configuration](../reference/kv-config.md). It edits a
 copy of the document and hands the result to `onSave`; the device list page
 writes it to the `avenabox` bucket. When adding, the page builds the key from
 `site_id`, `box_id` and `source_id`; when editing, it keeps the existing key.

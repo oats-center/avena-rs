@@ -3,7 +3,7 @@
  * calibrated values, the deflection of each event, the calibration and a report page.
  *
  * {@link BundleBuilder} takes the exporter's CSV chunks as they arrive. Each chunk goes
- * straight into the archive's `raw_volts.csv` (never held whole) and, when processed
+ * straight into the archive's raw CSV (never held whole) and, when processed
  * files are wanted, through the CSV reader into per-channel arrays. `finish` then
  * processes the channels and writes the other files. The archive's bytes go to one
  * `write` function: a file on disk, or a list of parts for a Blob.
@@ -15,9 +15,8 @@
  *
  * @module
  */
-import { channelsOf, type LabJackConfig } from '../labjack-config';
+import { channelsOf, inputSummary, isVwire, rawUnit, type LabJackConfig } from '../labjack-config';
 import { channelName } from '../plot/units';
-import { inputRange } from '../rate-limit';
 import { buildCalibrationInfo, type BuildInfo } from './calibration-info';
 import { CsvReader, formatTimestamp } from './csv-reader';
 import { detects, eventsOf, processChannel, resolveRate, type Processed, type ProcessedChannel } from './process';
@@ -30,7 +29,7 @@ export interface BundleContents {
     report: boolean;
     /** `calibrated.csv` and `deflection.csv`. */
     calibrated: boolean;
-    /** `raw_volts.csv`; alone, the download is the plain `.csv`. */
+    /** The raw CSV ({@link rawFile}); alone, the download is the plain `.csv`. */
     raw: boolean;
     /** `calibration.json`. */
     calibration: boolean;
@@ -76,14 +75,16 @@ export const PROCESS_CAP_SAMPLES = 12_000_000;
  */
 export const MEMORY_CAP_SAMPLES = 2_000_000;
 
-/** Names of the files in the archive. */
+/** Names of the files in the archive; the raw CSV's is {@link rawFile}. */
 export const BUNDLE_FILES = {
-    raw: 'raw_volts.csv',
     calibrated: 'calibrated.csv',
     deflection: 'deflection.csv',
     calibration: 'calibration.json',
     report: 'report.html'
 } as const;
+
+/** Name of the raw CSV: `raw_volts.csv` for a LabJack, `raw.csv` for a vibrating-wire device (Hz and °C). */
+export const rawFile = (config: LabJackConfig): string => (isVwire(config.sensor_settings) ? 'raw.csv' : 'raw_volts.csv');
 
 /** True when the download is an archive, false for the plain CSV. */
 export const isZip = (contents: BundleContents): boolean =>
@@ -221,7 +222,7 @@ export class BundleBuilder {
     }
 
     /**
-     * Takes the next chunk of the exporter's CSV: into `raw_volts.csv` when raw data is
+     * Takes the next chunk of the exporter's CSV: into the raw CSV when raw data is
      * wanted, and into the reader when it is processed.
      *
      * @param data - The chunk's bytes.
@@ -231,8 +232,8 @@ export class BundleBuilder {
         this.options.signal?.throwIfAborted();
         if (this.options.contents.raw) {
             if (!this.rawEntry) {
-                this.rawEntry = this.zip.file(BUNDLE_FILES.raw);
-                this.files.push(BUNDLE_FILES.raw);
+                this.rawEntry = this.zip.file(rawFile(this.options.config));
+                this.files.push(rawFile(this.options.config));
             }
             await this.rawEntry.write(data);
         }
@@ -305,14 +306,17 @@ export class BundleBuilder {
         const { config } = this.options;
         const samples = this.reader!.finish();
         const wanted = new Set(this.options.channels);
-        const rows = channelsOf(config.sensor_settings).filter(
-            (row) => wanted.has(row.channel) && samples.some((entry) => entry.channel === row.channel)
-        );
+        const settings = config.sensor_settings;
+        // Every later step names a channel by `row.name`, so unnamed ones get their input name here.
+        const rows = channelsOf(settings)
+            .filter((row) => wanted.has(row.channel) && samples.some((entry) => entry.channel === row.channel))
+            .map((row) => ({ ...row, name: channelName(row, settings) }));
         const rate = resolveRate(config.sensor_settings.scan_rate_hz, samples);
         const channels: ProcessedChannel[] = [];
         for (const row of rows) {
             await this.tick();
-            channels.push(processChannel(samples.find((entry) => entry.channel === row.channel)!, row, rate.fs, detects(row, rows)));
+            const channel = processChannel(samples.find((entry) => entry.channel === row.channel)!, row, rate.fs, detects(row, rows));
+            channels.push({ ...channel, rawUnit: rawUnit(settings, row.channel) });
         }
         await this.tick();
         return { rate, channels, events: eventsOf(channels, rate.fs) };
@@ -357,8 +361,8 @@ export class BundleBuilder {
         const { config, contents, startIso, endIso } = this.options;
         this.options.signal?.throwIfAborted();
         if (contents.raw && !this.rawEntry) {
-            this.rawEntry = this.zip.file(BUNDLE_FILES.raw);
-            this.files.push(BUNDLE_FILES.raw);
+            this.rawEntry = this.zip.file(rawFile(config));
+            this.files.push(rawFile(config));
         }
         await this.rawEntry?.close();
 
@@ -394,7 +398,7 @@ export class BundleBuilder {
                     endMs: new Date(endIso).getTime(),
                     timeZone,
                     zone: zoneName(timeZone, startMs),
-                    range: inputRange(config.sensor_settings.gains)
+                    range: inputSummary(config.sensor_settings)
                 })
             );
             await this.text(BUNDLE_FILES.report, html);

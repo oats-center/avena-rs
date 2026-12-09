@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { applyCalibration } from './calibration';
 import { channelsOf, normalizeSensorSettings, withChannels, type ChannelConfig } from './labjack-config';
-import { copyToSameType, GEOPHONE_DEFAULTS, geophoneCalibration, geophoneInputs, withSensorType } from './sensor-presets';
+import {
+    copyToSameType,
+    GEOPHONE_DEFAULTS,
+    geophoneCalibration,
+    geophoneInputs,
+    VW_STRAIN_DEFAULTS,
+    vwStrainCalibration,
+    vwStrainInputs,
+    withSensorType
+} from './sensor-presets';
 
 /** A raw-volts channel. */
 const volts = (channel: number, extra: Partial<ChannelConfig> = {}): ChannelConfig => ({
@@ -104,5 +113,25 @@ describe('copyToSameType', () => {
     it('clears the filters of the others when the source has none', () => {
         const [, b] = copyToSameType([volts(0), volts(1, { filters: { despike: true } })], volts(0));
         expect('filters' in b).toBe(false);
+    });
+});
+
+describe('vibrating-wire strain', () => {
+    it('computes G·(f² − f0²)/1000 and reads its parameters back', () => {
+        const cal = vwStrainCalibration({ factor: 4.062, zeroHz: 950 })!;
+        expect(cal.unit).toBe('µε');
+        expect(applyCalibration(cal, 950)).toBeCloseTo(0, 9);
+        expect(applyCalibration(cal, 1000)).toBeCloseTo((4.062 * (1000 ** 2 - 950 ** 2)) / 1000, 9);
+        expect(vwStrainInputs(cal)).toEqual({ factor: 4.062, zeroHz: 950 });
+        expect(vwStrainInputs({ type: 'linear', a: 1, b: 0 })).toEqual(VW_STRAIN_DEFAULTS);
+        expect(vwStrainCalibration({ factor: NaN, zeroHz: 1 })).toBeNull();
+    });
+
+    it('is the strain preset of a gauge, and frequency its raw reading', () => {
+        const gauge: ChannelConfig = { channel: 0, format: 'frequency', calibration: { type: 'identity', unit: 'Hz' }, unit: 'Hz' };
+        const strain = withSensorType(gauge, 'strain', true);
+        expect(strain.calibration).toEqual(vwStrainCalibration(VW_STRAIN_DEFAULTS));
+        expect(withSensorType(strain, 'frequency', true).calibration).toEqual({ type: 'identity', unit: 'Hz' });
+        expect(withSensorType(gauge, 'custom', true).calibration).toEqual({ type: 'linear', a: 1, b: 0, unit: 'Hz' });
     });
 });

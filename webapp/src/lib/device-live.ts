@@ -26,7 +26,7 @@
 import type { NatsConnection, Subscription } from "@nats-io/nats-core";
 import { applyCalibration, type CalibrationSpec } from "./calibration";
 import { FlatBufferParser } from "./flatbuffer-parser";
-import { channelsOf, type LabJackConfig, type SensorSettings } from "./labjack-config";
+import { channelsOf, inputName, type LabJackConfig, type SensorSettings } from "./labjack-config";
 import { liveLabJackChannelSubject, viewLabJackChannelSubject } from "./subjects";
 import { ViewWatchdog, viewDecimation, viewRateHz } from "./view-stream";
 
@@ -307,7 +307,7 @@ export interface SparkRow {
     channel: number;
     /** Position in the enabled-channel list, which picks the colour (`--s<n>`). */
     index: number;
-    /** Channel name, `AIN<n>` without one. */
+    /** Channel name; its input name (`AIN<n>`, `VW<n>`, `T<n>`) without one. */
     name: string;
     /** Unit of the calibrated values; `""` when unknown. */
     unit: string;
@@ -382,7 +382,7 @@ export class DeviceWatch {
         this.rowsInfo = (sparklines ? channels.slice(0, SPARK_MAX_CHANNELS) : []).map((row, index) => ({
             channel: row.channel,
             index,
-            name: row.name ?? `AIN${row.channel}`,
+            name: row.name ?? inputName(config.sensor_settings, row.channel),
             unit: row.unit ?? "",
             calibration: row.calibration
         }));

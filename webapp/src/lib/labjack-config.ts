@@ -1,11 +1,19 @@
 /**
- * LabJack config documents as stored in KV bucket `avenabox` under
+ * Device config documents as stored in KV bucket `avenabox` under
  * `<site>.<box>.<source>.config`, and the helpers that fill in missing fields.
+ *
+ * A device is a LabJack T7 or a Campbell CR6 with GRANITE VWIRE 305 modules
+ * (vibrating-wire gauges). Both use one document shape; a vibrating-wire device has
+ * `source_type` `vwire` and a `sensor_settings.vwire` block, and {@link normalizeLabJackConfig}
+ * keeps the two together. Its channels are gauges `0..8·modules` (frequency, Hz) and
+ * their thermistors `100 + gauge` (°C). {@link inputName} and {@link rawUnit} are the
+ * only places that tell the kinds apart for display.
  *
  * See `docs/src/reference/kv-config.md` for the fields.
  */
 import {
     normalizeCalibration,
+    MICROSTRAIN,
     RAW_UNIT,
     resolveCalibrationUnit,
     type CalibrationSpec
@@ -16,7 +24,7 @@ import {
     type ChannelFilterMap,
     type ChannelFilterSettings
 } from "./filter-settings";
-import { GAINS, maxScanRate, streamGain } from "./rate-limit";
+import { GAINS, inputRange, maxScanRate, streamGain } from "./rate-limit";
 
 /** `sensor_settings` of a LabJack config document. */
 export interface SensorSettings {
@@ -57,9 +65,85 @@ export interface SensorSettings {
      * `{ "0": "G1" }`. Absent when no channel has a name.
      */
     channel_names?: Record<string, string>;
+    /** Present exactly on a vibrating-wire device. */
+    vwire?: VwireSettings;
 }
 
-/** One LabJack config document. */
+/** The CR6 of a vibrating-wire device and its VWIRE 305 modules. */
+export interface VwireSettings {
+    /** CR6 address, `host` or `host:port`. */
+    logger: string;
+    /** CPI address of each VWIRE 305, in channel order. */
+    modules: number[];
+    /** Sweep `[low, high]` in Hz per gauge channel; {@link SWEEP_LIMITS_HZ} when absent. */
+    sweeps?: Record<string, [number, number]>;
+}
+
+/** Gauge inputs per VWIRE 305. */
+export const GAUGES_PER_MODULE = 8;
+/** Added to a gauge channel to get its thermistor channel. */
+export const TEMPERATURE_OFFSET = 100;
+/** Dynamic rates the CR6 program offers, Hz. */
+export const VW_RATES = [1, 10, 20, 50, 100] as const;
+/** Sweep range of the VWIRE 305, Hz; also the sweep of a gauge without one. */
+export const SWEEP_LIMITS_HZ: readonly [number, number] = Object.freeze([290, 6000]) as unknown as readonly [number, number];
+
+/** Whether settings belong to a vibrating-wire device. */
+export function isVwire(s: { vwire?: unknown } | null | undefined): boolean {
+    return !!s?.vwire;
+}
+
+/** Gauge channels of a vibrating-wire device (8 per module); 0 for a LabJack. */
+export function gaugeCount(s: { vwire?: VwireSettings } | null | undefined): number {
+    return (s?.vwire?.modules.length ?? 0) * GAUGES_PER_MODULE;
+}
+
+/**
+ * Name of a device input: `AIN<n>` on a LabJack; on a vibrating-wire device `VW<n>` for
+ * a gauge and `T<n>` for its thermistor, counted from 1 like the module's inputs.
+ */
+export function inputName(s: { vwire?: unknown } | null | undefined, channel: number): string {
+    if (!isVwire(s)) return `AIN${channel}`;
+    return channel >= TEMPERATURE_OFFSET ? `T${channel - TEMPERATURE_OFFSET + 1}` : `VW${channel + 1}`;
+}
+
+/** Unit of an input's raw values: `V` on a LabJack, `Hz` for a gauge, `°C` for a thermistor. */
+export function rawUnit(s: { vwire?: unknown } | null | undefined, channel: number): string {
+    if (!isVwire(s)) return RAW_UNIT;
+    return channel >= TEMPERATURE_OFFSET ? "°C" : "Hz";
+}
+
+/** What a device's inputs are, for its summary line: the LabJack's input range, or the VWIRE 305 count. */
+export function inputSummary(s: Pick<SensorSettings, "gains" | "vwire">): string {
+    return s.vwire ? `${s.vwire.modules.length} × VWIRE 305` : inputRange(s.gains);
+}
+
+/** Sensor type of an input with no calibration: `voltage`, `frequency` or `temperature`. */
+function rawFormat(s: { vwire?: unknown } | null | undefined, channel: number): string {
+    if (!isVwire(s)) return "voltage";
+    return channel >= TEMPERATURE_OFFSET ? "temperature" : "frequency";
+}
+
+/** Sweep of a gauge channel, Hz. */
+export function sweepOf(v: VwireSettings, channel: number): [number, number] {
+    return v.sweeps?.[String(channel)] ?? [SWEEP_LIMITS_HZ[0], SWEEP_LIMITS_HZ[1]];
+}
+
+/**
+ * Cleans a `vwire` block: a string logger, integer module addresses, and only sweeps
+ * that are two finite numbers under a channel-number key.
+ */
+function normalizeVwire(raw: any): VwireSettings {
+    const modules = (Array.isArray(raw?.modules) ? raw.modules : [20]).map(Number).filter(Number.isInteger);
+    const sweeps: Record<string, [number, number]> = {};
+    for (const [key, value] of Object.entries(raw?.sweeps ?? {})) {
+        const pair = Array.isArray(value) ? value.map(Number) : [];
+        if (/^\d+$/.test(key) && pair.length === 2 && pair.every(Number.isFinite)) sweeps[String(Number(key))] = [pair[0], pair[1]];
+    }
+    return { logger: typeof raw?.logger === "string" ? raw.logger.trim() : "", modules, ...(Object.keys(sweeps).length > 0 && { sweeps }) };
+}
+
+/** One device config document. */
 export interface LabJackConfig {
     /** Display name; must be unique (case-insensitive). */
     labjack_name: string;
@@ -134,7 +218,8 @@ export function normalizeSensorSettings(rawSensor: any): SensorSettings {
         calibrations:
             rawSensor?.calibrations && typeof rawSensor.calibrations === "object" ? rawSensor.calibrations : {},
         filters: normalizeFilterMap(rawSensor?.filters),
-        channel_names: normalizeNames(rawSensor?.channel_names)
+        channel_names: normalizeNames(rawSensor?.channel_names),
+        ...(rawSensor?.vwire && { vwire: normalizeVwire(rawSensor.vwire) })
     };
     return withChannels(base, channelsOf(base));
 }
@@ -150,6 +235,10 @@ export function normalizeSensorSettings(rawSensor: any): SensorSettings {
  * {@link normalizeSensorSettings}, and only the fields listed in {@link LabJackConfig}
  * are kept.
  *
+ * A config is a vibrating-wire one when `source_type` is `vwire` or it has a `vwire`
+ * block; it then gets both (a missing block starts as module 20 with no logger), and
+ * its `max_channels` is its gauge count. Any other config loses a stray `vwire` block.
+ *
  * `max_channels` is raised to cover the highest enabled channel: the streamer records
  * every enabled channel whatever `max_channels` says, so a stored channel is never
  * dropped or hidden from the form. (The form itself refuses to save a `max_channels`
@@ -161,14 +250,18 @@ export function normalizeSensorSettings(rawSensor: any): SensorSettings {
 export function normalizeLabJackConfig(raw: any): LabJackConfig | null {
     if (!raw || typeof raw !== "object") return null;
 
-    const sensor_settings = normalizeSensorSettings(raw.sensor_settings ?? {});
+    const { vwire: rawVwire, ...rawSensor } = raw.sensor_settings ?? {};
+    const vwire = raw.source_type === "vwire" || !!rawVwire;
+    const sensor_settings = normalizeSensorSettings(vwire ? { ...rawSensor, vwire: rawVwire ?? {} } : rawSensor);
     return {
         labjack_name: raw.labjack_name ?? "unknown",
         asset_number: Number(raw.asset_number ?? 0),
-        max_channels: Math.max(Number(raw.max_channels ?? 8), ...sensor_settings.channels_enabled.map((ch) => ch + 1)),
+        max_channels: vwire
+            ? gaugeCount(sensor_settings)
+            : Math.max(Number(raw.max_channels ?? 8), ...sensor_settings.channels_enabled.map((ch) => ch + 1)),
         site_id: raw.site_id ?? "",
         box_id: raw.box_id ?? "",
-        source_type: raw.source_type ?? "labjack",
+        source_type: vwire ? "vwire" : raw.source_type ?? "labjack",
         source_id: raw.source_id ?? raw.labjack_name ?? "",
         nats_subject: raw.nats_subject ?? "avenars",
         nats_stream: raw.nats_stream ?? "labjacks",
@@ -189,6 +282,21 @@ export function newLabJackConfig(): LabJackConfig {
         labjack_name: "",
         site_id: "i69",
         sensor_settings: { channels_enabled: [0, 1, 2] }
+    })!;
+}
+
+/**
+ * Starter config for a new vibrating-wire device: site `i65`, one VWIRE 305 at CPI
+ * address 20, 100 Hz, gauges 1 to 8 as raw frequency, stream `vwire`. Name, box, logger address and
+ * asset number are left for the user to fill in.
+ */
+export function newVwireConfig(): LabJackConfig {
+    return normalizeLabJackConfig({
+        labjack_name: "",
+        site_id: "i65",
+        source_type: "vwire",
+        nats_stream: "vwire",
+        sensor_settings: { scan_rate_hz: 100, scans_per_read: 1, channels_enabled: [0, 1, 2, 3, 4, 5, 6, 7], vwire: { logger: "", modules: [20] } }
     })!;
 }
 
@@ -239,13 +347,33 @@ export const SENSOR_TYPES: readonly SensorType[] = Object.freeze([
 ]);
 
 /**
+ * Sensor types of a vibrating-wire gauge. `frequency` is the raw reading; `strain` is
+ * `G·(f² − f0²)/1000` (see `sensor-presets.ts`). Thermistors are always `temperature`.
+ */
+export const VW_SENSOR_TYPES: readonly SensorType[] = Object.freeze([
+    { format: "frequency", label: "Frequency", units: ["Hz"] },
+    { format: "strain", label: "Strain gauge", units: [MICROSTRAIN] },
+    { format: "custom", label: "Custom", units: [] }
+]);
+
+/** Sensor types offered for a device's channels. */
+export function sensorTypes(s: { vwire?: unknown } | null | undefined): readonly SensorType[] {
+    return isVwire(s) ? VW_SENSOR_TYPES : SENSOR_TYPES;
+}
+
+/**
  * Looks up a sensor type by its `data_formats` value.
  *
  * @param format - Stored `data_formats` entry.
  * @returns The type, or `undefined` for a value not in {@link SENSOR_TYPES}.
  */
 export function findSensorType(format: string | undefined): SensorType | undefined {
-    return SENSOR_TYPES.find((type) => type.format === format);
+    return [...SENSOR_TYPES, ...VW_SENSOR_TYPES].find((type) => type.format === format);
+}
+
+/** Name of a sensor type for display; a format not listed is shown capitalized. */
+export function sensorLabel(format: string): string {
+    return findSensorType(format)?.label ?? format.charAt(0).toUpperCase() + format.slice(1);
 }
 
 /**
@@ -261,7 +389,7 @@ export function findSensorType(format: string | undefined): SensorType | undefin
  * @returns The sensor type format to store.
  */
 export function sensorFormatForUnit(format: string | undefined, unit: string): string {
-    if (format && format !== "voltage") return format;
+    if (format && format !== "voltage" && format !== "frequency") return format;
     return SENSOR_TYPES.find((type) => type.format !== "voltage" && type.units.includes(unit))?.format ?? "custom";
 }
 
@@ -288,7 +416,7 @@ export interface ChannelConfig {
 
 /** The per-channel fields of `sensor_settings`; only `channels_enabled` is required. */
 export type ChannelFields = Pick<SensorSettings, "channels_enabled"> &
-    Partial<Pick<SensorSettings, "data_formats" | "measurement_units" | "calibrations" | "filters" | "channel_names">>;
+    Partial<Pick<SensorSettings, "data_formats" | "measurement_units" | "calibrations" | "filters" | "channel_names" | "vwire">>;
 
 /**
  * Reads the per-channel fields of `sensor_settings` as one row per enabled channel.
@@ -311,12 +439,12 @@ export function channelsOf(s: ChannelFields): ChannelConfig[] {
         const channel = Number(entry);
         if (!Number.isInteger(channel) || channel < 0 || rows.has(channel)) return;
         const calibration = normalizeCalibration(s.calibrations?.[String(channel)]);
-        const unit = resolveCalibrationUnit(calibration, s.measurement_units?.[index]);
+        const unit = resolveCalibrationUnit(calibration, s.measurement_units?.[index], rawUnit(s, channel));
         const filters = normalizeChannelFilters(s.filters?.[String(channel)]);
         const name = normalizeNames(s.channel_names)[String(channel)];
         rows.set(channel, {
             channel,
-            format: s.data_formats?.[index] || "voltage",
+            format: s.data_formats?.[index] || rawFormat(s, channel),
             calibration: unit === undefined ? calibration : { ...calibration, unit },
             ...(unit !== undefined && { unit }),
             ...(filters && { filters }),
@@ -367,12 +495,13 @@ export function withChannels(s: SensorSettings, rows: ChannelConfig[]): SensorSe
     const measurement_units: string[] = [];
     for (const row of sorted) {
         const key = String(row.channel);
+        const raw = rawUnit(s, row.channel);
         const calibration = normalizeCalibration(row.calibration);
-        const unit = resolveCalibrationUnit(calibration, row.unit);
+        const unit = resolveCalibrationUnit(calibration, row.unit, raw);
         calibrations[key] = unit === undefined ? calibration : { ...calibration, unit };
-        const format = row.format || "voltage";
+        const format = row.channel >= TEMPERATURE_OFFSET && isVwire(s) ? "temperature" : row.format || rawFormat(s, row.channel);
         data_formats.push(calibration.type === "identity" ? format : sensorFormatForUnit(format, unit ?? ""));
-        measurement_units.push(unit ?? RAW_UNIT);
+        measurement_units.push(unit ?? raw);
         const filters = normalizeChannelFilters(row.filters);
         if (filters) allFilters[key] = filters;
         else delete allFilters[key];
@@ -469,6 +598,7 @@ export function validateConfig(c: LabJackConfig, others: Iterable<LabJackConfig>
     const need = (field: string, ok: boolean, message: string) => {
         if (!ok) errors[field] ??= message;
     };
+    if (s.vwire) return validateVwire(c, s.vwire, errors, need);
     const beyond = s.channels_enabled.filter((ch) => ch >= c.max_channels);
     const missingUnit = channelsMissingUnit(s);
     const count = s.channels_enabled.length;
@@ -488,5 +618,42 @@ export function validateConfig(c: LabJackConfig, others: Iterable<LabJackConfig>
     need("gains", maxRate !== null, "Gain 1000 supports one channel");
     need("channels_enabled", s.channels_enabled.length > 0, "At least one channel must be enabled");
     need("calibration_units", missingUnit.length === 0, `Choose the unit of the calibration on channel ${missingUnit.join(", ")}.`);
+    return errors;
+}
+
+/**
+ * The vibrating-wire part of {@link validateConfig}: what the CR6 program needs (see
+ * `rust-ljm/src/crbasic.rs`). A logger address; module addresses from 1 to 125, at
+ * least one and none twice; a rate from {@link VW_RATES}; every enabled channel a gauge
+ * or thermistor of the modules; every sweep inside {@link SWEEP_LIMITS_HZ} with low
+ * below high; and the common identity fields.
+ */
+function validateVwire(
+    c: LabJackConfig,
+    v: VwireSettings,
+    errors: Record<string, string>,
+    need: (field: string, ok: boolean, message: string) => void
+): Record<string, string> {
+    const s = c.sensor_settings;
+    const gauges = gaugeCount(s);
+    const outside = s.channels_enabled.filter((ch) => (ch >= TEMPERATURE_OFFSET ? ch - TEMPERATURE_OFFSET : ch) >= gauges);
+    const badSweeps = Object.entries(v.sweeps ?? {})
+        .filter(([, [low, high]]) => !(SWEEP_LIMITS_HZ[0] <= low && low < high && high <= SWEEP_LIMITS_HZ[1]))
+        .map(([ch]) => inputName(s, Number(ch)));
+    need("labjack_name", (c.labjack_name ?? "").trim() !== "", "Name is required");
+    need("asset_number", c.asset_number > 0, "Asset number must be greater than 0");
+    need("rotate_secs", c.rotate_secs > 0, "Rotate seconds must be greater than 0");
+    need("nats_subject", (c.nats_subject ?? "").trim() !== "", "NATS subject is required");
+    need("nats_stream", (c.nats_stream ?? "").trim() !== "", "NATS stream is required");
+    need("logger", v.logger.trim() !== "", "Logger address is required");
+    need("modules", v.modules.length > 0, "At least one module is required");
+    need("modules", v.modules.every((a) => Number.isInteger(a) && a >= 1 && a <= 125), "Module addresses are 1 to 125");
+    need("modules", new Set(v.modules).size === v.modules.length, "A module address is listed twice");
+    need("scan_rate_hz", (VW_RATES as readonly number[]).includes(s.scan_rate_hz), `Rate must be ${VW_RATES.join(", ")} Hz`);
+    need("channels_enabled", s.channels_enabled.length > 0, "At least one channel must be enabled");
+    need("channels_enabled", outside.length === 0, `${outside.map((ch) => inputName(s, ch)).join(", ")} is beyond the modules`);
+    need("sweeps", badSweeps.length === 0, `Sweep of ${badSweeps.join(", ")} must be within ${SWEEP_LIMITS_HZ[0]}–${SWEEP_LIMITS_HZ[1]} Hz, low below high`);
+    const missingUnit = channelsMissingUnit(s);
+    need("calibration_units", missingUnit.length === 0, `Choose the unit of the calibration on ${missingUnit.map((ch) => inputName(s, ch)).join(", ")}.`);
     return errors;
 }

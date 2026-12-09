@@ -28,7 +28,7 @@ fn main() -> Result<(), LJMError> {
         ljm_mode::init_ljm()?;
     }
 
-    let handle = labjack::open_labjack_from_env()?;
+    let handle = labjack::open_from_env()?;
 
     let info = labjack::handle_info(handle)?;
     let num_ains = match info.device_type {
