@@ -29,9 +29,33 @@
         onNoView?: () => void;
         /** Called by the settings button. */
         onEdit: () => void;
+        /**
+         * Called by the Stop/Start button with the new `labjack_on_off`; resolves once
+         * saved. Without it the card has no such button.
+         */
+        onPower?: (on: boolean) => Promise<void>;
     }
 
-    let { id, config, service, sparklines, fullRate = false, onNoView, onEdit }: Props = $props();
+    let { id, config, service, sparklines, fullRate = false, onNoView, onEdit, onPower }: Props = $props();
+
+    /** True while a Stop or Start is being saved. */
+    let switching = $state(false);
+
+    /**
+     * Stops (after confirming) or starts acquisition. Stopping makes the box close the
+     * device, so it can be unplugged or swapped; Start opens whatever is at its address.
+     */
+    async function togglePower() {
+        if (!onPower || switching) return;
+        const on = !config.sensor_settings.labjack_on_off;
+        if (!on && !confirm(`Stop recording on ${config.labjack_name}?\n\nThe box closes the device, so it can be unplugged or swapped. Press Start to record again.`)) return;
+        switching = true;
+        try {
+            await onPower(on);
+        } finally {
+            switching = false;
+        }
+    }
 
     /** Sparkline box in path units; the SVG stretches it to the row. */
     const SPARK_WIDTH = 120;
@@ -111,6 +135,11 @@ shows a row per channel (`li[data-spark]`): name, the last 5 s as a min/max line
 calibrated value with unit, updated 4 times a second. Without, it receives one message
 every 2 s from one channel, for the state only, and lists its channels by sensor type.
 It unsubscribes when it is removed or its config changes.
+
+The footer has Stop/Start (`[data-power]`, with `onPower`): it saves `labjack_on_off`
+off (after a confirm) or on. Off, the box's streamer closes the device; on, it opens
+whatever LabJack (T4, T7 or T8) answers at the box's address, so a device can be
+swapped between Stop and Start.
 -->
 <article class="panel flex flex-col" data-device={id}>
     <a href={`/labjacks/plots/${config.asset_number}?key=${encodeURIComponent(id)}`} class="flex flex-1 flex-col gap-[18px] p-5 pb-4">
@@ -149,7 +178,13 @@ It unsubscribes when it is removed or its config changes.
             </ul>
         {/if}
     </a>
-    <div class="flex justify-end border-t border-line px-2 py-1">
+    <div class="flex items-center justify-end gap-1 border-t border-line px-2 py-1">
+        {#if onPower}
+            <button type="button" class="btn-line" data-power={sensor.labjack_on_off ? "on" : "off"} disabled={switching}
+                title={sensor.labjack_on_off ? "Stop recording and release the device" : "Start recording"} onclick={togglePower}>
+                {switching ? "Saving…" : sensor.labjack_on_off ? "Stop" : "Start"}
+            </button>
+        {/if}
         <button type="button" class="btn-icon" aria-label="Device settings" onclick={onEdit}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h7M14 5h1M3 13h1M8 13h7"/><circle cx="12" cy="5" r="2"/><circle cx="6" cy="13" r="2"/></svg>
         </button>

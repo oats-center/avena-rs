@@ -56,8 +56,10 @@ lose the newest data and a consumer's progress; the archiver's checkpoints
 below keep the latter from creating duplicates.
 
 **streamer** mirrors its configuration key from central `avenabox` into the
-local bucket, opens the LabJack at `LABJACK_IP`, checks it is a T7 with the
-expected serial, and streams the enabled channels. Each read becomes one
+local bucket, opens the LabJack at `LABJACK_IP`, checks it is a T4, T7 or T8 (with the
+expected serial, unless that is `ANY`), sets its inputs up for its model, and
+streams the enabled channels. With recording switched off in the webapp it closes
+the device and waits. Each read becomes one
 message per channel on `avenars.<site>.<box>.<source>.live.chNN`. A
 configuration change stops the stream and starts it again with the new
 settings. It keeps its sample timeline in step with the system clock by

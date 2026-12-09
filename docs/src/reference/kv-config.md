@@ -87,8 +87,13 @@ overhead without more data.
 
 ## Gain and scan rate
 
-The streamer reads every input single-ended and maps `gains` to the T7's input
-range (`ain_range_volts` in `rust-ljm/src/main.rs`). A smaller range resolves
+On a T7 the streamer reads every input single-ended and maps `gains` to its input
+range (`range_volts` in `rust-ljm/src/main.rs`). Other models (`input_setup` in
+the same file): a T8's inputs are isolated and differential, and it takes the
+smallest of its ranges that covers the T7 range (±11, ±1.2, ±0.15 or ±0.018 V),
+with the stream resolution chosen from the scan rate (it streams 20 Hz or
+more); a T4 has fixed ranges (AIN0-AIN3 ±10 V, AIN4-AIN11 0-2.5 V) and ignores
+`gains`. The limits below are the T7's, which the webapp enforces. A smaller range resolves
 smaller signals, and the T7 then needs longer to settle between channels, so the
 fastest scan rate drops with the gain and the number of enabled channels. The
 values are scans per second per channel at the default resolution index (T7

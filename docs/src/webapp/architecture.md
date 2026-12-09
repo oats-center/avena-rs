@@ -57,7 +57,9 @@ in missing fields and accepts older field names.
 If you have not logged in, the page shows only a link to the connect page.
 A card (`DeviceCard`) shows the name, a live state, the scan rate, the channel
 count, the input range of the gain, and its channels. Clicking a card opens
-its live plots.
+its live plots. Its **Stop** button (after a confirm) and **Start** button save
+`labjack_on_off` to the device's key; off, the box closes the LabJack so it can
+be swapped (see [Swap the LabJack](../operations/tasks.md#swap-the-labjack)).
 
 The state comes from the device's live subjects, with core NATS subscriptions
 on the shared connection (`src/lib/device-live.ts`): Recording while messages

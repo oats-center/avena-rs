@@ -1,4 +1,4 @@
-//! LabJack T7 connection and handle-inspection helpers for the `streamer` binary.
+//! LabJack T4/T7/T8 connection and handle-inspection helpers for the `streamer` binary.
 //!
 //! The streamer only supports direct Ethernet opens by IP address; it never runs LJM
 //! device discovery. These helpers handle environment parsing, device verification,
@@ -7,7 +7,7 @@
 //!
 //! # Configuration
 //!
-//! * `LABJACK_IP` - IPv4 address of the T7. Required unless `LABJACK_IDENTIFIER`
+//! * `LABJACK_IP` - IPv4 address of the LabJack. Required unless `LABJACK_IDENTIFIER`
 //!   holds an IPv4 address.
 //! * `LABJACK_IDENTIFIER` - Fallback for `LABJACK_IP`, used only when it parses as
 //!   an IPv4 address.
@@ -17,6 +17,11 @@
 //!
 //! For all of these, surrounding whitespace is trimmed, and an empty value or `ANY`
 //! (any case) counts as unset.
+//!
+//! Any T4, T7 or T8 at the address is accepted, so a device can be swapped for
+//! another model at the same address without changing the box (leave
+//! `LABJACK_SERIAL` unset for that). The streamer then sets the device up for its
+//! model.
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -127,10 +132,10 @@ fn is_stream_active_error(err: &LJMError) -> bool {
 
 /// Opens, verifies, and self-tests the LabJack configured by environment.
 ///
-/// Opens a T7 over Ethernet at the configured IP address, then checks the device
-/// type, the IP reported by the handle (skipped when LJM reports none), and the
-/// optional serial number. As a self-test it reads `STREAM_SETTLING_US` and writes
-/// the same value back. If a stale active stream blocks the write, it sends
+/// Opens the LabJack over Ethernet at the configured IP address, then checks that it
+/// is a T4, T7 or T8, the IP reported by the handle (skipped when LJM reports none),
+/// and the optional serial number. As a self-test it reads `STREAM_SETTLING_US`
+/// (present on all three models) and writes the same value back. If a stale active stream blocks the write, it sends
 /// `stream_stop` once and retries. If any check fails, the handle is closed before
 /// the error is returned.
 ///
@@ -141,7 +146,7 @@ fn is_stream_active_error(err: &LJMError) -> bool {
 /// # Errors
 ///
 /// Returns `LJMError::LibraryError` if no IP address is configured, the device
-/// cannot be opened, the handle info cannot be read, the device is not a T7, its
+/// cannot be opened, the handle info cannot be read, the device is not a T4, T7 or T8, its
 /// IP or serial number does not match, or the self-test read or write fails
 /// (including after `stream_stop`, or if `stream_stop` itself fails).
 pub fn open_from_env() -> Result<i32, LJMError> {
@@ -155,7 +160,7 @@ pub fn open_from_env() -> Result<i32, LJMError> {
     }
 
     let handle = LJMLibrary::open_jack(
-        DeviceType::T7,
+        DeviceType::ANY,
         ConnectionType::ETHERNET,
         requested_ip.as_str(),
     )
@@ -174,9 +179,9 @@ pub fn open_from_env() -> Result<i32, LJMError> {
             ))
         })?;
 
-        if !matches!(info.device_type, DeviceType::T7) {
+        if !is_supported_model(&info.device_type) {
             return Err(LJMError::LibraryError(format!(
-                "Connected device at '{}' is not a T7: {:?}",
+                "Connected device at '{}' is not a T4, T7 or T8: {:?}",
                 requested_ip, info.device_type
             )));
         }
@@ -198,14 +203,15 @@ pub fn open_from_env() -> Result<i32, LJMError> {
             }
         }
 
-        let settling_us = LJMLibrary::read_name(handle, "STREAM_SETTLING_US").map_err(|err| {
+        let register = "STREAM_SETTLING_US";
+        let settling_us = LJMLibrary::read_name(handle, register).map_err(|err| {
             LJMError::LibraryError(format!(
-                "LabJack self-test read failed for '{}': STREAM_SETTLING_US: {:?}",
+                "LabJack self-test read failed for '{}': {register}: {:?}",
                 requested_ip, err
             ))
         })?;
 
-        match LJMLibrary::write_name(handle, "STREAM_SETTLING_US", settling_us) {
+        match LJMLibrary::write_name(handle, register, settling_us) {
             Ok(_) => {}
             Err(err) if is_stream_active_error(&err) => {
                 eprintln!(
@@ -218,10 +224,10 @@ pub fn open_from_env() -> Result<i32, LJMError> {
                         requested_ip, stop_err
                     ))
                 })?;
-                LJMLibrary::write_name(handle, "STREAM_SETTLING_US", settling_us).map_err(
+                LJMLibrary::write_name(handle, register, settling_us).map_err(
                     |retry_err| {
                         LJMError::LibraryError(format!(
-                            "LabJack self-test write failed after stream_stop for '{}': STREAM_SETTLING_US={}: {:?}",
+                            "LabJack self-test write failed after stream_stop for '{}': {register}={}: {:?}",
                             requested_ip, settling_us, retry_err
                         ))
                     },
@@ -229,7 +235,7 @@ pub fn open_from_env() -> Result<i32, LJMError> {
             }
             Err(err) => {
                 return Err(LJMError::LibraryError(format!(
-                    "LabJack self-test write failed for '{}': STREAM_SETTLING_US={}: {:?}",
+                    "LabJack self-test write failed for '{}': {register}={}: {:?}",
                     requested_ip, settling_us, err
                 )));
             }
@@ -249,6 +255,11 @@ pub fn open_from_env() -> Result<i32, LJMError> {
     }
 
     Ok(handle)
+}
+
+/// Whether the streamer can drive this model: T4, T7 or T8.
+pub fn is_supported_model(device_type: &DeviceType) -> bool {
+    matches!(device_type, DeviceType::T4 | DeviceType::T7 | DeviceType::T8)
 }
 
 /// Reads LabJack metadata for an open handle.
@@ -309,6 +320,15 @@ mod tests {
 
         let ip = handle_ip_address(&info).expect("conversion should succeed");
         assert_eq!(ip.as_deref(), Some("192.168.1.102"));
+    }
+
+    /// Checks which models are accepted.
+    #[test]
+    fn t4_t7_and_t8_are_supported() {
+        assert!(is_supported_model(&DeviceType::T4));
+        assert!(is_supported_model(&DeviceType::T7));
+        assert!(is_supported_model(&DeviceType::T8));
+        assert!(!is_supported_model(&DeviceType::DIGIT));
     }
 
     /// Checks that address 0 is treated as missing.

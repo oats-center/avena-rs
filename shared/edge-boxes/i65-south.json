@@ -1,0 +1,109 @@
+{
+  "site_id": "i65",
+  "box_id": "i65-south",
+  "source": {
+    "type": "labjack",
+    "id": "i65-lj1"
+  },
+  "nats": {
+    "root_subject": "avenars",
+    "local_servers": "nats://127.0.0.1:4222",
+    "config_servers": "nats://nats1.oats:4222,nats://nats2.oats:4222",
+    "config_jetstream_domain": "",
+    "leaf_server_name": "i65-south-leaf",
+    "leaf_listen": "127.0.0.1:4222",
+    "monitor_listen": "127.0.0.1:8222",
+    "jetstream_domain": "edge-i65-south",
+    "jetstream_store_dir": "/var/lib/nats/jetstream",
+    "leaf_credentials_path": "/etc/nats/creds/leaf.creds",
+    "leaf_remotes": [
+      "nats://nats1.oats:7422",
+      "nats://nats2.oats:7422"
+    ],
+    "stream_max_bytes": 100000000000,
+    "kv_bucket": "avenabox",
+    "kv_key": "i65.i65-south.i65-lj1.config",
+    "stream_name": "labjacks"
+  },
+  "paths": {
+    "rust_creds_file": "/etc/avena-rs/apt.creds",
+    "output_dir": "/data/avena/outputs",
+    "parquet_dir": "/data/avena/parquet",
+    "exporter_http_url": "http://127.0.0.1:9001",
+    "nats_dir": "/data/nats"
+  },
+  "labjack": {
+    "name": "I65-South",
+    "asset_number": 1003,
+    "max_channels": 8,
+    "ip": "192.168.1.0",
+    "serial": "ANY",
+    "identifier": "",
+    "usb_id": "ANY",
+    "open_order": "ethernet",
+    "rotate_secs": 300,
+    "sensor_settings": {
+      "scans_per_read": 100,
+      "scan_rate_hz": 500,
+      "channels_enabled": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "gains": 1,
+      "data_formats": [
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage"
+      ],
+      "measurement_units": [
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V"
+      ],
+      "labjack_on_off": true,
+      "calibrations": {
+        "0": {
+          "type": "identity"
+        },
+        "1": {
+          "type": "identity"
+        },
+        "2": {
+          "type": "identity"
+        },
+        "3": {
+          "type": "identity"
+        },
+        "4": {
+          "type": "identity"
+        },
+        "5": {
+          "type": "identity"
+        },
+        "6": {
+          "type": "identity"
+        },
+        "7": {
+          "type": "identity"
+        }
+      }
+    }
+  },
+  "service_user": "avena"
+}

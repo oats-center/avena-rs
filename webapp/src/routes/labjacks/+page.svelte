@@ -186,6 +186,26 @@
     }
 
     /**
+     * Saves a device's `labjack_on_off` from its card's Stop/Start button, under the
+     * key it was loaded from. On failure `actionError` says so and the card keeps its
+     * state.
+     *
+     * @param key - The device's KV key.
+     * @param config - The device as shown.
+     * @param on - The new state.
+     */
+    async function setPower(key: string, config: LabJackConfig, on: boolean) {
+        actionError = "";
+        const updated = { ...config, sensor_settings: { ...config.sensor_settings, labjack_on_off: on } };
+        const result = await configStore.save(updated, { key });
+        if (result.ok) {
+            labjacks = configStore.configs();
+        } else {
+            actionError = `Could not ${on ? "start" : "stop"} "${config.labjack_name}": ${result.message}`;
+        }
+    }
+
+    /**
      * Ends the session (login data and shared connection) and does a full page load of
      * `/?manual`, so the login page waits instead of using a built-in login again.
      */
@@ -284,7 +304,8 @@ key behind, is a dismissible line above the cards.
                     {#each Array.from(labjacks) as [key, config], index (key)}
                         <DeviceCard id={key} {config} {service} sparklines={sparklines[index] ?? false}
                             fullRate={noView.has(key)} onNoView={() => (noView = new Set(noView).add(key))}
-                            onEdit={() => setEditor({ s: "editing", key, original: config })} />
+                            onEdit={() => setEditor({ s: "editing", key, original: config })}
+                            onPower={(on) => setPower(key, config, on)} />
                     {/each}
                     <div class="grid min-h-[240px] grid-rows-2 divide-y divide-dashed divide-edge rounded-xl border border-dashed border-edge text-[15px] text-muted">
                         {#each [["add-device", "LabJack", newLabJackConfig], ["add-vwire", "Vibrating wire", newVwireConfig]] as const as [id, label, starter]}

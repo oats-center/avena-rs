@@ -235,6 +235,16 @@ def exporter_env(config: dict) -> dict:
     }
 
 
+def render_nats_leaf_container(config: dict, repo: Path) -> str:
+    """The leaf server's Quadlet unit, with its JetStream store at `paths.nats_dir`
+    (default /home/user/nats)."""
+    nats_dir = config["paths"].get("nats_dir", "/home/user/nats")
+    template = (repo / "shared/nats-leaf.container").read_text(encoding="utf-8")
+    return template.replace(
+        "Volume=/home/user/nats:/var/lib/nats:Z", f"Volume={nats_dir}:/var/lib/nats:Z"
+    )
+
+
 def camera_env(config: dict) -> dict:
     """Environment of the live camera relay; the camera's URL comes from /etc/avena-camera.env."""
     nats = config["nats"]
@@ -330,6 +340,7 @@ def main():
         output = (repo / args.output_dir).resolve()
         write_text(output / "nats-leaf.conf", render_nats_leaf(config, display_config_path))
         write_text(output / "alloy.container", render_alloy_container(config, display_config_path))
+        write_text(output / "nats-leaf.container", render_nats_leaf_container(config, repo))
         write_json(output / "streamer.env.json", streamer_env(config))
         write_json(output / "archiver.env.json", archiver_env(config))
         write_json(output / "exporter.env.json", exporter_env(config))
@@ -338,6 +349,7 @@ def main():
         rendered = [
             output / "nats-leaf.conf",
             output / "alloy.container",
+            output / "nats-leaf.container",
             output / "streamer.env.json",
             output / "archiver.env.json",
             output / "exporter.env.json",

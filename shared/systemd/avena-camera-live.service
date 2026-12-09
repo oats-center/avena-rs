@@ -16,7 +16,7 @@ Type=simple
 User=user
 Group=user
 Environment=AVENA_CONFIG_DIR=/etc/avena-rs
-EnvironmentFile=/etc/avena-camera.env
+EnvironmentFile=-/etc/avena-camera.env
 EnvironmentFile=-/etc/avena-camera-live.env
 ExecStart=/usr/local/libexec/avena-rs/avena-service-run.sh camera
 Restart=always

@@ -38,6 +38,26 @@ sudo systemctl start avena-archiver avena-exporter
 sudo systemctl start avena-streamer
 ```
 
+## Swap the LabJack
+
+A box takes a T4, T7 or T8, and a swap needs no change on the box when its
+profile's `labjack.serial` is `ANY` (otherwise set the new serial in the profile
+and reinstall, see [Install a new build](#install-a-new-build)):
+
+1. In the webapp, press **Stop** on the device's card. The streamer stops the
+   stream and closes the device; the card shows Stopped.
+2. Swap the LabJack. Give the new one the same IP address (a DHCP reservation for
+   its MAC address, or a static address set with Kipling).
+3. Check the device's channels and gain in its settings: a T8 has AIN0-AIN7, a T4
+   AIN0-AIN11 with fixed ranges. A channel the model lacks stops the streamer
+   with an error in its log.
+4. Press **Start**. The streamer opens whatever answers at the address and logs
+   its model and how it set it up:
+
+```bash
+journalctl -u avena-streamer -n 20 --no-pager | grep labjack
+```
+
 ## Change channels, sample rate, calibration or filters
 
 Edit the box's configuration in the webapp. It writes the central key and the

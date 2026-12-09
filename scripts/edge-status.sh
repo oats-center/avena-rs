@@ -51,7 +51,8 @@ else
 fi
 
 printf '\nRecent output\n'
-latest_labjack=$(find /home/user/avena-rs/rust-ljm/parquet -type f \
+parquet_dir=$(jq -r '.paths.parquet_dir // empty' /etc/avena-rs/profile.json 2>/dev/null || true)
+latest_labjack=$(find "${parquet_dir:-/home/user/avena-rs/rust-ljm/parquet}" -type f \
   \( -name '*.parquet' -o -name '*.parquet.inprogress' \) \
   -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
 latest_camera=$(find /extstore/camera -type f \

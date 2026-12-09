@@ -1,10 +1,23 @@
-//! The `streamer` binary: streams a LabJack T7's analog inputs into NATS JetStream.
+//! The `streamer` binary: streams a LabJack T4, T7 or T8's analog inputs into NATS
+//! JetStream.
 //!
 //! The first stage of the LabJack data path: streamer -> local JetStream -> archiver
 //! -> Parquet, with the exporter serving the Parquet files over NATS. The shared
 //! parts (config feed, run loop, publishing) are in the `service` module; this file
-//! is what is specific to the T7: opening it, setting its input range from the
-//! config's gain, streaming, and timestamping the batches ([`StreamClock`]).
+//! is what is specific to the LabJack: opening it, setting up its inputs for its
+//! model ([`input_setup`]), streaming, and timestamping the batches ([`StreamClock`]).
+//!
+//! The model is whatever answers at `LABJACK_IP`, so a T8 can be swapped for a T7 or
+//! T4 at the same address: switch the device off in the webapp (the streamer closes
+//! it), swap, switch it on. Per the LabJack T-series datasheet:
+//!
+//! * T7: single-ended inputs, the range from the gain (+/-10, 1, 0.1, 0.01 V).
+//! * T8: isolated differential inputs AIN0-AIN7, so no negative channel is set. The
+//!   range is the smallest T8 range that covers the gain's T7 range (+/-11, 1.2,
+//!   0.15, 0.018 V). Its stream rate depends on the resolution index, so the index is
+//!   chosen from the scan rate ([`t8_stream_resolution`]); it streams 20 Hz or more.
+//! * T4: fixed ranges (AIN0-AIN3 +/-10 V, AIN4-AIN11 0-2.5 V), so the gain is
+//!   ignored; AIN4-AIN11 are switched to analog through `DIO_ANALOG_ENABLE`.
 //!
 //! A change to the run settings ([`LabJackRun`]: on/off, rate, scans per read,
 //! channels, gain, identity, stream) restarts the stream; other edits such as a
@@ -24,7 +37,7 @@
 //!   [`StreamClock`] numbers the batches, times them from the actual scan rate, and
 //!   slews toward the system clock by at most 1 ms a minute.
 //! * Scans LJM fills with `-9999.0` after a buffer overflow are published as NaN.
-//! * After writing the input range the streamer reads it back from the T7 and fails
+//! * After writing the input range the streamer reads it back from the device and fails
 //!   the run if the device reports another range, so a gain change is verified on
 //!   the device itself.
 
@@ -84,7 +97,13 @@ impl LabJackRun {
             on: s.labjack_on_off,
             scans_per_read: s.scans_per_read,
             rate_hz: s.scan_rate_hz,
-            channels: s.channels_enabled.clone(),
+            // Ascending and unique: the T8 needs its AINs in order in the scan list.
+            channels: {
+                let mut channels = s.channels_enabled.clone();
+                channels.sort_unstable();
+                channels.dedup();
+                channels
+            },
             range_v: range_volts(s.gains),
             source: c.source(),
             stream: c.nats_stream.clone(),
@@ -93,7 +112,7 @@ impl LabJackRun {
 }
 
 /// T7 input range for a gain: 1, 10, 100, 1000 select +/-10, 1, 0.1, 0.01 V; any
-/// other value +/-10 V.
+/// other value +/-10 V. Other models map it in [`input_setup`].
 fn range_volts(gain: i32) -> f64 {
     match gain {
         10 => 1.0,
@@ -103,7 +122,111 @@ fn range_volts(gain: i32) -> f64 {
     }
 }
 
-/// Owns an open T7: stops its stream, ends the reader thread and closes the handle
+/// T8 input ranges, +/- volts, from the T8 analog input page of the datasheet.
+const T8_RANGES_V: [f64; 11] = [0.018, 0.036, 0.075, 0.15, 0.3, 0.6, 1.2, 2.4, 4.8, 9.6, 11.0];
+
+/// T8 stream scan rates by `STREAM_RESOLUTION_INDEX` 1-16: (index, min Hz, max Hz),
+/// from the datasheet's stream data rate table (A-1-1, Table A.1.9). The rate does
+/// not depend on the number of channels: the T8 samples them simultaneously.
+const T8_STREAM_RATES: [(u32, f64, f64); 16] = [
+    (1, 892.0, 43402.0),
+    (2, 595.0, 43402.0),
+    (3, 446.0, 32553.0),
+    (4, 298.0, 43402.0),
+    (5, 223.0, 32552.0),
+    (6, 150.0, 21701.0),
+    (7, 143.0, 20833.0),
+    (8, 111.0, 16276.0),
+    (9, 75.0, 10850.0),
+    (10, 71.0, 10416.0),
+    (11, 56.0, 8138.0),
+    (12, 37.0, 5425.0),
+    (13, 36.0, 5208.0),
+    (14, 28.0, 4069.0),
+    (15, 20.0, 2034.0),
+    (16, 20.0, 1017.0),
+];
+
+/// The T8 stream resolution index for a scan rate: the highest (lowest-noise) index
+/// whose rate range holds it.
+///
+/// # Errors
+///
+/// When no index can stream at that rate (below 20 Hz or above 43402 Hz).
+fn t8_stream_resolution(rate_hz: f64) -> Result<u32> {
+    T8_STREAM_RATES
+        .iter()
+        .rev()
+        .find(|(_, min, max)| (*min..=*max).contains(&rate_hz))
+        .map(|(index, _, _)| *index)
+        .ok_or_else(|| anyhow!("the T8 cannot stream at {rate_hz} Hz (it streams 20 to 43402 Hz)"))
+}
+
+/// How one model's inputs are set up for a run (see the module docs).
+#[derive(Debug, PartialEq)]
+struct InputSetup {
+    /// Write `AIN_ALL_NEGATIVE_CH` = 199 (single-ended). T7 only.
+    single_ended: bool,
+    /// Range written to `AIN_ALL_RANGE` and read back, +/- volts; `None` when fixed (T4).
+    range_v: Option<f64>,
+    /// Bits for `DIO_ANALOG_ENABLE` (and cleared in `DIO_INHIBIT`): T4 AIN4-AIN11.
+    analog_enable: u32,
+    /// `STREAM_RESOLUTION_INDEX` to write; `None` leaves the device default (T4, T7).
+    stream_resolution: Option<u32>,
+    /// Logged when set, such as a gain the model cannot apply.
+    note: Option<String>,
+}
+
+/// Decides how to set up `model`'s inputs for a T7-style range, the enabled channels
+/// and the scan rate.
+///
+/// # Errors
+///
+/// An unsupported model, a channel the model does not have, or a rate the T8 cannot
+/// stream.
+fn input_setup(model: &DeviceType, range_v: f64, channels: &[u8], rate_hz: f64) -> Result<InputSetup> {
+    let highest = match model {
+        DeviceType::T4 => 11,
+        DeviceType::T7 => 13,
+        DeviceType::T8 => 7,
+        other => return Err(anyhow!("unsupported LabJack {other:?}")),
+    };
+    if let Some(ch) = channels.iter().find(|ch| **ch > highest) {
+        return Err(anyhow!("the {model:?} has no AIN{ch} (AIN0-AIN{highest})"));
+    }
+    Ok(match model {
+        DeviceType::T7 => InputSetup {
+            single_ended: true,
+            range_v: Some(range_v),
+            analog_enable: 0,
+            stream_resolution: None,
+            note: None,
+        },
+        DeviceType::T8 => {
+            let range = T8_RANGES_V.iter().copied().find(|r| *r >= range_v).unwrap_or(11.0);
+            let index = t8_stream_resolution(rate_hz)?;
+            InputSetup {
+                single_ended: false,
+                range_v: Some(range),
+                analog_enable: 0,
+                stream_resolution: Some(index),
+                note: Some(format!("T8: differential inputs, range +/-{range} V, stream resolution index {index}")),
+            }
+        }
+        _ => {
+            let ignored = if range_v != 10.0 { "; the gain is ignored" } else { "" };
+            InputSetup {
+                single_ended: false,
+                range_v: None,
+                analog_enable: channels.iter().filter(|ch| **ch >= 4).fold(0, |mask, ch| mask | 1 << ch),
+                stream_resolution: None,
+                note: Some(format!("T4: fixed ranges, AIN0-AIN3 +/-10 V and AIN4-AIN11 0-2.5 V{ignored}")),
+            }
+        }
+    })
+}
+
+/// Owns an open LabJack: stops its stream, ends the reader thread and closes the handle
 /// when dropped, which is how a run is stopped on every path.
 struct LabJack {
     handle: i32,
@@ -118,8 +241,9 @@ impl Drop for LabJack {
     }
 }
 
-/// Opens the T7 and configures its inputs: single-ended, the run's range (read back
-/// and checked), resolution index 0, automatic settling.
+/// Opens the LabJack and configures its inputs for its model ([`input_setup`]): the
+/// range (read back and checked), command-response resolution index 0 (automatic),
+/// automatic settling, and on the T8 the stream resolution for the scan rate.
 fn open_and_configure(run: &LabJackRun) -> Result<LabJack> {
     let handle = labjack::open_from_env().ljm()?;
     let device = LabJack {
@@ -131,24 +255,42 @@ fn open_and_configure(run: &LabJackRun) -> Result<LabJack> {
         "[labjack] {:?} serial {} via {:?}",
         info.device_type, info.serial_number, info.connection_type
     );
-    if matches!(info.device_type, DeviceType::T7) {
+    let setup = input_setup(&info.device_type, run.range_v, &run.channels, run.rate_hz)?;
+    if let Some(note) = &setup.note {
+        println!("[labjack] {note}");
+    }
+    if setup.single_ended {
         // 199 selects GND as the negative input: single-ended.
         LJMLibrary::write_name(handle, "AIN_ALL_NEGATIVE_CH", 199_u32).ljm()?;
     }
-    LJMLibrary::write_name(handle, "AIN_ALL_RANGE", run.range_v).ljm()?;
+    if setup.analog_enable != 0 {
+        // Clear the lines' inhibit bits so the analog-enable write applies to them.
+        let inhibit = LJMLibrary::read_name(handle, "DIO_INHIBIT").ljm()? as u32;
+        LJMLibrary::write_name(handle, "DIO_INHIBIT", inhibit & !setup.analog_enable).ljm()?;
+        let analog = LJMLibrary::read_name(handle, "DIO_ANALOG_ENABLE").ljm()? as u32;
+        LJMLibrary::write_name(handle, "DIO_ANALOG_ENABLE", analog | setup.analog_enable).ljm()?;
+    }
+    if let Some(range) = setup.range_v {
+        LJMLibrary::write_name(handle, "AIN_ALL_RANGE", range).ljm()?;
+    }
     LJMLibrary::write_name(handle, "AIN_ALL_RESOLUTION_INDEX", 0_u32).ljm()?;
     LJMLibrary::write_name(handle, "STREAM_SETTLING_US", 0_u32).ljm()?;
-    for ch in &run.channels {
-        let reported = LJMLibrary::read_name(handle, format!("AIN{ch}_RANGE")).ljm()?;
-        if (reported - run.range_v).abs() > run.range_v * 1e-3 {
-            return Err(anyhow!("AIN{ch} reports range +/-{reported} V, expected +/-{} V", run.range_v));
-        }
+    if let Some(index) = setup.stream_resolution {
+        LJMLibrary::write_name(handle, "STREAM_RESOLUTION_INDEX", index).ljm()?;
     }
-    println!("[labjack] Input range +/-{} V on {} channel(s), read back from the device", run.range_v, run.channels.len());
+    if let Some(range) = setup.range_v {
+        for ch in &run.channels {
+            let reported = LJMLibrary::read_name(handle, format!("AIN{ch}_RANGE")).ljm()?;
+            if (reported - range).abs() > range * 1e-3 {
+                return Err(anyhow!("AIN{ch} reports range +/-{reported} V, expected +/-{range} V"));
+            }
+        }
+        println!("[labjack] Input range +/-{range} V on {} channel(s), read back from the device", run.channels.len());
+    }
     Ok(device)
 }
 
-/// Streams the T7 with one set of run settings until an error. Never returns while
+/// Streams the LabJack with one set of run settings until an error. Never returns while
 /// the device is switched off.
 async fn acquire(nats: Nats, run: LabJackRun) -> Result<()> {
     if !run.on {
@@ -698,6 +840,52 @@ fn derive_sample_interval_ns(actual_rate: f64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t7_setup_is_unchanged() {
+        let setup = input_setup(&DeviceType::T7, 1.0, &[0, 13], 2000.0).unwrap();
+        assert_eq!(
+            setup,
+            InputSetup { single_ended: true, range_v: Some(1.0), analog_enable: 0, stream_resolution: None, note: None }
+        );
+        assert!(input_setup(&DeviceType::T7, 10.0, &[14], 100.0).is_err());
+    }
+
+    #[test]
+    fn t8_takes_the_smallest_range_covering_the_gain() {
+        let range = |gain_range: f64| input_setup(&DeviceType::T8, gain_range, &[0], 100.0).unwrap().range_v;
+        assert_eq!(range(10.0), Some(11.0));
+        assert_eq!(range(1.0), Some(1.2));
+        assert_eq!(range(0.1), Some(0.15));
+        assert_eq!(range(0.01), Some(0.018));
+        let setup = input_setup(&DeviceType::T8, 10.0, &[0, 7], 100.0).unwrap();
+        assert!(!setup.single_ended);
+        assert_eq!(setup.analog_enable, 0);
+        assert!(input_setup(&DeviceType::T8, 10.0, &[8], 100.0).is_err());
+    }
+
+    #[test]
+    fn t8_stream_resolution_follows_the_rate() {
+        assert_eq!(t8_stream_resolution(20.0).unwrap(), 16);
+        assert_eq!(t8_stream_resolution(100.0).unwrap(), 16);
+        assert_eq!(t8_stream_resolution(1017.0).unwrap(), 16);
+        assert_eq!(t8_stream_resolution(2000.0).unwrap(), 15);
+        assert_eq!(t8_stream_resolution(5000.0).unwrap(), 13);
+        assert_eq!(t8_stream_resolution(43402.0).unwrap(), 4);
+        assert!(t8_stream_resolution(10.0).is_err());
+        assert!(t8_stream_resolution(50000.0).is_err());
+    }
+
+    #[test]
+    fn t4_enables_analog_on_flexible_lines_and_ignores_gain() {
+        let setup = input_setup(&DeviceType::T4, 1.0, &[0, 3, 4, 11], 1000.0).unwrap();
+        assert_eq!(setup.range_v, None);
+        assert!(!setup.single_ended);
+        assert_eq!(setup.analog_enable, (1 << 4) | (1 << 11));
+        assert!(setup.note.unwrap().contains("gain is ignored"));
+        assert_eq!(input_setup(&DeviceType::T4, 10.0, &[0, 1], 1000.0).unwrap().analog_enable, 0);
+        assert!(input_setup(&DeviceType::T4, 10.0, &[12], 1000.0).is_err());
+    }
 
     #[test]
     fn gains_select_the_t7_input_range() {

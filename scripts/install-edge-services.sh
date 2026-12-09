@@ -51,6 +51,20 @@ if [[ ! -s "$PROFILE" ]]; then
 fi
 
 BOX_ID="$(jq -er '.box_id' "$PROFILE")"
+# The services run as the profile's service_user, by default the owner of this
+# checkout, with their working directory in this checkout.
+SERVICE_USER="$(jq -r '.service_user // empty' "$PROFILE")"
+SERVICE_USER="${SERVICE_USER:-$(stat -c '%U' "$REPO_ROOT")}"
+SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
+
+# Installs a unit from shared/systemd with this box's user and checkout.
+install_unit() {
+  sed -e "s|^User=user$|User=$SERVICE_USER|" \
+      -e "s|^Group=user$|Group=$SERVICE_GROUP|" \
+      -e "s|^WorkingDirectory=/home/user/avena-rs/|WorkingDirectory=$REPO_ROOT/|" \
+      "$REPO_ROOT/shared/systemd/$1" | sudo tee "/etc/systemd/system/$1" >/dev/null
+  sudo chmod 0644 "/etc/systemd/system/$1"
+}
 BUNDLE_REL="target/edge-config/$BOX_ID"
 BUNDLE="$REPO_ROOT/$BUNDLE_REL"
 
@@ -64,13 +78,13 @@ cargo build --manifest-path rust-ljm/Cargo.toml --release \
 
 sudo install -d -m 0755 /etc/avena-rs
 sudo install -d -m 0755 /usr/local/libexec/avena-rs
-sudo install -d -o user -g user -m 0755 /var/lib/avena-rs/metrics
+sudo install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0755 /var/lib/avena-rs/metrics
 sudo install -m 0644 "$PROFILE" /etc/avena-rs/profile.json
 sudo install -m 0644 "$BUNDLE/streamer.env.json" /etc/avena-rs/streamer.env.json
 sudo install -m 0644 "$BUNDLE/archiver.env.json" /etc/avena-rs/archiver.env.json
 sudo install -m 0644 "$BUNDLE/exporter.env.json" /etc/avena-rs/exporter.env.json
 sudo install -m 0644 "$BUNDLE/camera.env.json" /etc/avena-rs/camera.env.json
-sudo install -o root -g user -m 0640 \
+sudo install -o root -g "$SERVICE_GROUP" -m 0640 \
   "$REPO_ROOT/rust-ljm/apt.creds" /etc/avena-rs/apt.creds
 sudo install -m 0755 \
   "$REPO_ROOT/rust-ljm/avena-service-run.sh" \
@@ -88,18 +102,14 @@ for binary in streamer archiver exporter camera; do
 done
 
 for unit in avena-streamer avena-archiver avena-exporter; do
-  sudo install -m 0644 \
-    "$REPO_ROOT/shared/systemd/$unit.service" \
-    "/etc/systemd/system/$unit.service"
+  install_unit "$unit.service"
   # Wait for local JetStream before starting (see scripts/wait-for-local-nats.sh).
   sudo install -d -m 0755 "/etc/systemd/system/$unit.service.d"
   sudo install -m 0644 \
     "$REPO_ROOT/shared/systemd/10-nats-ready.conf" \
     "/etc/systemd/system/$unit.service.d/10-nats-ready.conf"
 done
-sudo install -m 0644 \
-  "$REPO_ROOT/shared/systemd/avena-health-metrics.service" \
-  /etc/systemd/system/avena-health-metrics.service
+install_unit avena-health-metrics.service
 sudo install -m 0644 \
   "$REPO_ROOT/shared/systemd/avena-health-metrics.timer" \
   /etc/systemd/system/avena-health-metrics.timer
@@ -108,14 +118,12 @@ sudo install -m 0644 "$REPO_ROOT/shared/config.alloy" \
 sudo install -m 0644 "$BUNDLE/alloy.container" \
   /etc/containers/systemd/alloy.container
 
-# The live camera relay, on boxes whose camera detector is set up (its
-# /etc/avena-camera.env holds the camera's URL).
+# The live camera relay, on boxes with a camera: its URL is in the camera
+# detector's /etc/avena-camera.env or in /etc/avena-camera-live.env.
 HAS_CAMERA=false
-if sudo test -s /etc/avena-camera.env; then
+if sudo test -s /etc/avena-camera.env || sudo test -s /etc/avena-camera-live.env; then
   HAS_CAMERA=true
-  sudo install -m 0644 \
-    "$REPO_ROOT/shared/systemd/avena-camera-live.service" \
-    /etc/systemd/system/avena-camera-live.service
+  install_unit avena-camera-live.service
 fi
 
 sudo systemctl daemon-reload

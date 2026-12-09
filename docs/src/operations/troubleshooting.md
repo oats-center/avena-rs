@@ -35,8 +35,9 @@ ping -c 3 <labjack ip>
 ```
 
 Common causes: the LabJack lost power or its network link, it came back on a
-different address (it needs a DHCP reservation), or a different T7 was
-connected and its serial does not match the profile. Fix the cause, then
+different address (it needs a DHCP reservation), or a different device was
+connected and its serial does not match the profile (set the serial to `ANY`
+to accept any T4, T7 or T8 at the address). Fix the cause, then
 `sudo systemctl start avena-streamer`.
 
 ## The configuration does not update

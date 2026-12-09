@@ -33,7 +33,7 @@ uses when the variable is unset.
 | `CENTRAL_CFG_KEY` | `CFG_KEY` | Central key to mirror from. |
 | `CENTRAL_JS_DOMAIN` | `CFG_JS_DOMAIN` | JetStream domain on the central server, if any. |
 | `STREAM_MAX_BYTES` | unlimited | Size limit of the JetStream stream, in bytes. When full, the oldest messages are discarded. |
-| `LABJACK_IP` | none, required | IPv4 address of the LabJack T7. |
+| `LABJACK_IP` | none, required | IPv4 address of the LabJack: a T4, T7 or T8. |
 | `LABJACK_IDENTIFIER` | unset | Used instead of `LABJACK_IP` only if it is an IPv4 address. |
 | `LABJACK_SERIAL` | unset | Expected serial number. A device with a different serial is refused. `ANY` or a non-number turns the check off. |
 | `LABJACK_NAME` | unset | Name used in log messages. |

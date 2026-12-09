@@ -32,6 +32,7 @@ missing or empty.
 |---|---|---|
 | `site_id` | yes | Site name, e.g. `i69`. First token of subjects and keys. |
 | `box_id` | yes | This box, e.g. `i69-mu1`. Also its hostname. |
+| `service_user` | no | Login user the services run as; `scripts/install-edge-services.sh` also points their working directory at the checkout it runs from. Default: the owner of that checkout. |
 | `source.type` | yes | `labjack`. |
 | `source.id` | yes | This box's LabJack in subjects and keys, e.g. `i69-lj2`. |
 
@@ -47,7 +48,7 @@ missing or empty.
 | `leaf_listen` | yes | Client listen address of the local server, `127.0.0.1:4222`. |
 | `monitor_listen` | yes | Monitoring listen address, `127.0.0.1:8222`. |
 | `jetstream_domain` | yes | This box's JetStream domain, `edge-<box_id>`. Must be unique. |
-| `jetstream_store_dir` | yes | Store directory **inside the container**, `/var/lib/nats/jetstream`. On the host it is under `/home/user/nats`. |
+| `jetstream_store_dir` | yes | Store directory **inside the container**, `/var/lib/nats/jetstream`. On the host it is under `paths.nats_dir`. |
 | `leaf_credentials_path` | yes | Leaf credentials **inside the container**, `/etc/nats/creds/leaf.creds`. On the host, `/etc/containers/systemd/creds/leaf.creds`. |
 | `leaf_remotes` | yes, at least one | Central leaf endpoints: `nats://nats1.oats:7422`, `nats://nats2.oats:7422`. |
 | `stream_max_bytes` | no | Size limit of the local stream in bytes, a positive integer. The oldest messages are dropped when it is reached. |
@@ -61,6 +62,7 @@ missing or empty.
 |---|---|---|
 | `rust_creds_file` | yes | Credentials the services use: `/etc/avena-rs/apt.creds`. |
 | `parquet_dir` | yes | Root of the archive. |
+| `nats_dir` | no | Host directory of the local NATS server's store, mounted into its container. Default `/home/user/nats`. |
 | `output_dir` | yes | Written to the streamer's environment; the streamer does not currently use it. |
 | `exporter_http_url` | yes | Written to the streamer's environment; not used by the current services. |
 
@@ -70,9 +72,9 @@ missing or empty.
 |---|---|---|
 | `name` | yes | Name of the LabJack. Usually the same as `source.id`. |
 | `asset_number` | yes | Unique integer shown in the webapp and used in archive paths. |
-| `max_channels` | yes | Analog inputs the webapp offers, `14` for a T7. |
+| `max_channels` | yes | Analog inputs the webapp offers: `14` for a T7, `8` for a T8, `12` for a T4. |
 | `ip` | yes | The LabJack's reserved IPv4 address. |
-| `serial` | yes | The LabJack's serial number. The streamer refuses a different device. |
+| `serial` | yes | The LabJack's serial number; the streamer refuses a different device. `ANY` accepts whichever T4, T7 or T8 answers at `ip`, so the device can be swapped (see [Swap the LabJack](../operations/tasks.md#swap-the-labjack)). |
 | `rotate_secs` | yes | Archive file window in seconds, normally `300`. |
 | `sensor_settings` | yes | Initial recording settings. `scans_per_read` and `scan_rate_hz` are required and `channels_enabled` must not be empty. The whole object is copied into the [device configuration](kv-config.md). |
 | `max_failures` | no | Becomes `STREAMER_MAX_LABJACK_FAILURES`. Default `5`. |

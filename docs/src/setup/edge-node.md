@@ -11,7 +11,7 @@ installing packages and the first Rust build.
 ## What you need
 
 **Hardware.** The edge computer (a LattePanda running Fedora on x86-64) with its
-large data disk mounted at `/extstore`, a LabJack T7 on the same Ethernet
+large data disk mounted at `/extstore`, a LabJack T7, T8 or T4 on the same Ethernet
 network, and a DHCP reservation for the LabJack so its address never changes.
 
 **Accounts and credentials.** Ask the NATS administrator for two files made for
@@ -45,7 +45,10 @@ and the LabJack serial in the profile must be the serial of the device actually
 wired to this box.
 
 The commands run on the edge node as the login user `user`, unless shown with
-`sudo`.
+`sudo`. Another user works too: the services run as the owner of the checkout
+(or the profile's `service_user`), so replace `/home/user` below with its home.
+To keep the data on another disk, set `paths.parquet_dir` and `paths.nats_dir`
+in the profile (step 6) and create those directories instead.
 
 ## 1. Prepare Fedora
 
@@ -141,7 +144,7 @@ The streamer talks to the LabJack through LabJack's LJM library. Download the
 LJM installer for Linux (x86-64) from [labjack.com](https://labjack.com) and run
 it. It installs `libLabJackM.so` into the system library path.
 
-**Check:** the library is visible, the LabJack answers, and it opens as a T7.
+**Check:** the library is visible, the LabJack answers, and it opens.
 
 ```bash
 ldconfig -p | grep LabJackM
@@ -150,11 +153,12 @@ cd /home/user/avena-rs/rust-ljm
 LABJACK_IP=$LABJACK_IP cargo run --example info
 ```
 
-The last command prints `Device Type: T7` and the IP address. It does not print
-the serial number. Read the serial from the label on the T7 (or with LabJack's
-Kipling application) and write it down for the next step. The streamer checks
-it every time it connects and refuses a device with a different serial, so a
-mistake here shows up immediately at step 10.
+The last command prints the device type (T4, T7 or T8) and the IP address. It does
+not print the serial number. Read the serial from the label on the LabJack (or
+with LabJack's Kipling application) and write it down for the next step. The
+streamer checks it every time it connects and refuses a device with a different
+serial, so a mistake here shows up immediately at step 10. To be able to swap
+the LabJack for another one later, use `ANY` as the serial instead.
 
 ## 6. Write the box profile
 
@@ -181,7 +185,7 @@ reference](../reference/profile.md) describes every field.
 | `labjack.name` | `$SOURCE_ID` |
 | `labjack.asset_number` | `$ASSET_NUMBER` |
 | `labjack.ip` | `$LABJACK_IP` |
-| `labjack.serial` | the serial from the label |
+| `labjack.serial` | the serial from the label, or `ANY` |
 | `labjack.sensor_settings` | the channels, scan rate and calibrations to record |
 
 Render the generated files into a folder of their own:
@@ -231,7 +235,7 @@ managed by systemd through Quadlet files.
 cd /home/user/avena-rs
 B=target/edge-config/$BOX_ID
 sudo install -m 0644 $B/nats-leaf.conf           /etc/containers/systemd/nats-leaf.conf
-sudo install -m 0644 shared/nats-leaf.container   /etc/containers/systemd/nats-leaf.container
+sudo install -m 0644 $B/nats-leaf.container       /etc/containers/systemd/nats-leaf.container
 sudo install -m 0644 shared/nats-exporter.container /etc/containers/systemd/nats-exporter.container
 sudo install -m 0644 shared/config.alloy          /etc/containers/systemd/config.alloy
 sudo install -m 0644 $B/alloy.container           /etc/containers/systemd/alloy.container
