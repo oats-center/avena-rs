@@ -82,6 +82,18 @@ In `worker` mode the exporter subscribes to
 `<NATS_SUBJECT>.<SITE_ID>.<BOX_ID>.<SOURCE_ID>.export.request`, so these values
 must match the box's configuration exactly.
 
+## camera
+
+The live camera relay, `avena-camera-live` (see [Camera subjects](subjects.md#camera-subjects)).
+Its unit reads `camera.env.json` and the detector's `/etc/avena-camera.env`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CAMERA_SOURCE` or `AVENA_CAMERA_SOURCE` | none, required | The camera's stream URL, such as `rtsp://<user>:<password>@192.168.1.10/h264Preview_01_sub`. Use the H.264 sub stream: browsers play it as it is. The login never appears in the log. |
+| `CAMERA_FFMPEG` | `ffmpeg` | The ffmpeg program. |
+| `NATS_SUBJECT` | `avenars` | First token of the camera subjects. |
+| `SITE_ID`, `BOX_ID` | `unknown-site`, `unknown-box` | Site and box tokens of the camera subjects. |
+
 ## subscriber
 
 `subscriber` is a diagnostic tool and reads its settings from the environment

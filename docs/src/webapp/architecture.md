@@ -244,7 +244,7 @@ Back returns to the device list.
 
 The header has the device name, the scan rate and input range (gain 1, 10, 100
 or 1000 gives ±10, ±1, ±0.1 or ±0.01 V), the connection state, the camera
-button when the server relays a camera, and Download. A rail lists every
+button when the box or the server has a camera, and Download. A rail lists every
 enabled channel with a tick box, its colour, its name and, while ticked, its
 latest value. The rest is one toolbar, one plot and a tile per shown channel.
 On a narrow screen the rail sits above the plot and the toolbar wraps.

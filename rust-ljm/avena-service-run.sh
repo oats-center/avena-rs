@@ -5,9 +5,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="${1:-}"
 
 case "$APP_NAME" in
-  streamer|archiver|exporter) ;;
+  streamer|archiver|exporter|camera) ;;
   *)
-    echo "Usage: $0 <streamer|archiver|exporter>" >&2
+    echo "Usage: $0 <streamer|archiver|exporter|camera>" >&2
     exit 2
     ;;
 esac

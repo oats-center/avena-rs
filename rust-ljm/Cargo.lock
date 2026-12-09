@@ -2031,6 +2031,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "axum",
+ "bytes",
  "chrono",
  "chrono-tz",
  "clap",

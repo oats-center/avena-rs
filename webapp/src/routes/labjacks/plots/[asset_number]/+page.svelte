@@ -5,6 +5,9 @@
     import { env } from "$env/dynamic/public";
     import { configStore, readSession, sharedConnection } from "$lib/config-store";
     import type { NatsService } from "$lib/nats.svelte";
+    import type { NatsConnection } from "@nats-io/nats-core";
+    import { hasNatsCamera } from "$lib/camera";
+    import { cameraVideoPrefix } from "$lib/subjects";
     import ExportDialog from "$lib/components/ExportDialog.svelte";
     import ScopePlot from "$lib/components/ScopePlot.svelte";
     import { inputSummary, type LabJackConfig } from "$lib/labjack-config";
@@ -111,7 +114,11 @@
     /** Channels chosen for plotting, at most {@link maxPlotChannels}. Only these are received. */
     let selectedPlotChannels = $state<Set<number>>(new Set());
     /** True when the server relays a camera (`PUBLIC_CAMERA=1`, see `routes/camera`). */
-    const cameraAvailable = env.PUBLIC_CAMERA === "1";
+    const serverCamera = env.PUBLIC_CAMERA === "1";
+    /** The box's camera over NATS, once its `camera` service has answered. */
+    let natsCamera = $state<{ connection: NatsConnection; prefix: string } | null>(null);
+    /** True when there is a camera to show: the server's, else the box's. */
+    const cameraAvailable = $derived(serverCamera || natsCamera !== null);
     /** Whether the camera is shown; it streams only while shown. */
     let showCamera = $state<boolean>(false);
     /** Stacked rows chosen by the user; channels with different units are always stacked. */
@@ -399,6 +406,7 @@
             ? new Set(saved.channels)
             : pickInitialPlotChannels(settings.channels_enabled, selectedPlotChannels, maxPlotChannels);
         const next = new LiveFeed(service, config, keep);
+        if (!serverCamera) void findBoxCamera(service, config);
         const restored = next.scope;
         if (saved.windowSec !== undefined) restored.setWindow(saved.windowSec);
         if (saved.edge !== undefined) restored.setEdge(saved.edge);
@@ -416,6 +424,19 @@
             console.error("Error starting data subscription:", err);
             error = "Failed to start data subscription";
         }
+    }
+
+    /**
+     * Shows the camera button when the device's box answers on its camera subjects.
+     * A later answer for another box or connection is ignored.
+     */
+    async function findBoxCamera(service: NatsService, config: LabJackConfig) {
+        const prefix = cameraVideoPrefix(config);
+        if (natsCamera?.prefix === prefix && natsCamera.connection === service.connection) return;
+        const found = await hasNatsCamera(service.connection, prefix);
+        if (feed?.config !== config) return;
+        natsCamera = found ? { connection: service.connection, prefix } : null;
+        if (!found) showCamera = false;
     }
 
     /**
@@ -647,9 +668,11 @@ largest fitted depth.
 Keyboard: R, N, S choose the mode, A arms in Single, C toggles the cursors, 1 to 9
 tick or untick a channel, Escape closes the Y scale popover.
 
-Camera: when the server sets `PUBLIC_CAMERA=1`, the header's camera button shows
-`CameraView` (loaded on demand) beside the plot, above it on narrow screens; it
-streams `/camera` only while shown and the tab is visible.
+Camera: the header's camera button shows `CameraView` (loaded on demand) beside the
+plot, above it on narrow screens. It plays the server's `/camera` when the server sets
+`PUBLIC_CAMERA=1`, else the device's box camera over NATS when the box's `camera`
+service answers (`findBoxCamera`). Either streams only while shown and the tab is
+visible.
 
 Download: `ExportDialog` holds the form and an `ExportJob`
 (`$lib/plot/export-job.svelte`) runs the export on a connection of its own. The dialog
@@ -884,7 +907,13 @@ opens with the range the plot shows and the shown channels.
                     {#if showCamera}
                         <div class="order-first xl:order-none">
                             {#await import("$lib/components/CameraView.svelte") then { default: CameraView }}
-                                <CameraView src="/camera" />
+                                {#if natsCamera && !serverCamera}
+                                    {#key natsCamera}
+                                        <CameraView nats={natsCamera} />
+                                    {/key}
+                                {:else}
+                                    <CameraView src="/camera" />
+                                {/if}
                             {/await}
                         </div>
                     {/if}

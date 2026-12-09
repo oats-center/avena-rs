@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    cameraVideoPrefix,
     archiveExportRequestSubject,
     labjackConfigKey,
     liveLabJackChannelPattern,
@@ -147,5 +148,14 @@ describe('viewLabJackChannelSubject', () => {
             expect(['live', 'data']).toContain(live[at]);
             expect(view).toEqual([...live.slice(0, at), 'view', live[at + 1]]);
         }
+    });
+});
+
+describe('cameraVideoPrefix', () => {
+    it('matches the camera service on the box (rust-ljm subjects::camera_video)', () => {
+        expect(cameraVideoPrefix({ nats_subject: 'avenars', site_id: 'i69', box_id: 'I69 MU1' })).toBe(
+            'avenars.i69.i69-mu1.camera.video'
+        );
+        expect(cameraVideoPrefix({ site_id: ' ', box_id: null })).toBe('avenars.unknown-site.unknown-box.camera.video');
     });
 });

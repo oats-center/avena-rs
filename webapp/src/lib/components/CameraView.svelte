@@ -1,15 +1,18 @@
 <!--
 @component
-Live camera view: plays the fragmented-MP4 stream at `src` (the webapp's `/camera`
-route) with `playLiveMp4`. The stream runs only while the view is mounted and the tab
-is visible, so the box connects to the camera only while someone is watching. While
+Live camera view: plays a box's camera over NATS (`nats`: the connection and the
+box's camera subject prefix, with `playNatsCamera`), or the fragmented-MP4 stream at
+`src` (the webapp's `/camera` route, with `playLiveMp4`). The stream runs only while
+the view is mounted and the tab is visible, so the box reads its camera only while
+someone is watching. While
 (re)connecting, the last frame is dimmed under a spinner. Double-click for fullscreen.
 -->
 <script lang="ts">
     import { onMount } from "svelte";
-    import { playLiveMp4 } from "$lib/camera";
+    import type { NatsConnection } from "@nats-io/nats-core";
+    import { playLiveMp4, playNatsCamera } from "$lib/camera";
 
-    let { src }: { src: string } = $props();
+    let { src, nats }: { src?: string; nats?: { connection: NatsConnection; prefix: string } } = $props();
 
     let video: HTMLVideoElement;
     let live = $state(false);
@@ -18,7 +21,14 @@ is visible, so the box connects to the camera only while someone is watching. Wh
         let stop: (() => void) | null = null;
         const sync = () => {
             stop?.();
-            stop = document.hidden ? null : playLiveMp4(video, src, (value) => (live = value));
+            const onLive = (value: boolean) => (live = value);
+            stop = document.hidden
+                ? null
+                : nats
+                  ? playNatsCamera(video, nats.connection, nats.prefix, onLive)
+                  : src
+                    ? playLiveMp4(video, src, onLive)
+                    : null;
         };
         sync();
         document.addEventListener("visibilitychange", sync);

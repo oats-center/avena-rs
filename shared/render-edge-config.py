@@ -235,6 +235,21 @@ def exporter_env(config: dict) -> dict:
     }
 
 
+def camera_env(config: dict) -> dict:
+    """Environment of the live camera relay; the camera's URL comes from /etc/avena-camera.env."""
+    nats = config["nats"]
+    paths = config["paths"]
+    return {
+        "env": {
+            "NATS_SUBJECT": nats["root_subject"],
+            "NATS_SERVERS": nats["local_servers"],
+            "SITE_ID": config["site_id"],
+            "BOX_ID": config["box_id"],
+            "NATS_CREDS_FILE": paths["rust_creds_file"],
+        }
+    }
+
+
 def validate(config: dict):
     required = [
         "site_id",
@@ -318,6 +333,7 @@ def main():
         write_json(output / "streamer.env.json", streamer_env(config))
         write_json(output / "archiver.env.json", archiver_env(config))
         write_json(output / "exporter.env.json", exporter_env(config))
+        write_json(output / "camera.env.json", camera_env(config))
         write_json(output / "labjack-kv.generated.json", labjack_kv_config(config))
         rendered = [
             output / "nats-leaf.conf",
@@ -325,6 +341,7 @@ def main():
             output / "streamer.env.json",
             output / "archiver.env.json",
             output / "exporter.env.json",
+            output / "camera.env.json",
             output / "labjack-kv.generated.json",
         ]
     else:
@@ -339,6 +356,7 @@ def main():
         write_json(repo / "rust-ljm/streamer.env.json", streamer_env(config))
         write_json(repo / "rust-ljm/archiver.env.json", archiver_env(config))
         write_json(repo / "rust-ljm/exporter.env.json", exporter_env(config))
+        write_json(repo / "rust-ljm/camera.env.json", camera_env(config))
         write_json(
             repo / "shared/labjack-kv.generated.json", labjack_kv_config(config)
         )
@@ -348,6 +366,7 @@ def main():
             repo / "rust-ljm/streamer.env.json",
             repo / "rust-ljm/archiver.env.json",
             repo / "rust-ljm/exporter.env.json",
+            repo / "rust-ljm/camera.env.json",
             repo / "shared/labjack-kv.generated.json",
         ]
 

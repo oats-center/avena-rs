@@ -350,6 +350,14 @@ The roadside camera software lives in the separate `edge-code` repository and
 has its own installer and README. It is independent of the services above, so
 it can be installed now or later.
 
+Its `/etc/avena-camera.env` also feeds the live camera view in the webapp.
+Once that file exists, run `install-edge-services.sh` again: it then installs
+and enables `avena-camera-live`, which relays the camera over NATS only while
+someone watches.
+
+**Check:** `systemctl is-active avena-camera-live` prints `active`, and the
+camera button appears on the box's plot page in the webapp.
+
 ## 12. Reboot and verify
 
 A box that works until its first power cut is not finished. Install the status

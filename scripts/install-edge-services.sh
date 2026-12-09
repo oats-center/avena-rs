@@ -60,7 +60,7 @@ cd "$REPO_ROOT"
   --output-dir "$BUNDLE_REL"
 
 cargo build --manifest-path rust-ljm/Cargo.toml --release \
-  --bin streamer --bin archiver --bin exporter
+  --bin streamer --bin archiver --bin exporter --bin camera
 
 sudo install -d -m 0755 /etc/avena-rs
 sudo install -d -m 0755 /usr/local/libexec/avena-rs
@@ -69,6 +69,7 @@ sudo install -m 0644 "$PROFILE" /etc/avena-rs/profile.json
 sudo install -m 0644 "$BUNDLE/streamer.env.json" /etc/avena-rs/streamer.env.json
 sudo install -m 0644 "$BUNDLE/archiver.env.json" /etc/avena-rs/archiver.env.json
 sudo install -m 0644 "$BUNDLE/exporter.env.json" /etc/avena-rs/exporter.env.json
+sudo install -m 0644 "$BUNDLE/camera.env.json" /etc/avena-rs/camera.env.json
 sudo install -o root -g user -m 0640 \
   "$REPO_ROOT/rust-ljm/apt.creds" /etc/avena-rs/apt.creds
 sudo install -m 0755 \
@@ -80,7 +81,7 @@ sudo install -m 0755 \
 sudo install -m 0755 \
   "$REPO_ROOT/scripts/wait-for-local-nats.sh" \
   /usr/local/libexec/avena-rs/wait-for-local-nats
-for binary in streamer archiver exporter; do
+for binary in streamer archiver exporter camera; do
   sudo install -m 0755 \
     "$REPO_ROOT/rust-ljm/target/release/$binary" \
     "/usr/local/libexec/avena-rs/$binary"
@@ -107,14 +108,30 @@ sudo install -m 0644 "$REPO_ROOT/shared/config.alloy" \
 sudo install -m 0644 "$BUNDLE/alloy.container" \
   /etc/containers/systemd/alloy.container
 
+# The live camera relay, on boxes whose camera detector is set up (its
+# /etc/avena-camera.env holds the camera's URL).
+HAS_CAMERA=false
+if sudo test -s /etc/avena-camera.env; then
+  HAS_CAMERA=true
+  sudo install -m 0644 \
+    "$REPO_ROOT/shared/systemd/avena-camera-live.service" \
+    /etc/systemd/system/avena-camera-live.service
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable avena-streamer avena-archiver avena-exporter
+if [[ "$HAS_CAMERA" == true ]]; then
+  sudo systemctl enable avena-camera-live
+fi
 sudo systemctl enable --now avena-health-metrics.timer
 
 if [[ "$START_SERVICES" == true ]]; then
   sudo systemctl restart avena-streamer
   sudo systemctl restart avena-archiver avena-exporter
   sudo systemctl restart alloy
+  if [[ "$HAS_CAMERA" == true ]]; then
+    sudo systemctl restart avena-camera-live
+  fi
 fi
 
 echo "Installed persistent Avena services for $BOX_ID."

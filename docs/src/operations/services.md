@@ -13,11 +13,12 @@ and where its files live. Use it to tell a real fault from normal behavior.
 | `avena-streamer.service` | Rust binary | active (running) | on failure, but see below |
 | `avena-archiver.service` | Rust binary | active (running) | on failure |
 | `avena-exporter.service` | Rust binary | active (running) | on failure |
+| `avena-camera-live.service` | Rust binary, boxes with a camera only | active (running) | always |
 | `avena-health-metrics.timer` | systemd timer, every 15 s | active (waiting) | |
 | `avena-health-metrics.service` | shell script, oneshot | inactive between runs | |
 
-The three Rust services need `nats-leaf` (`Requires=`), so stopping the NATS
-server stops them too. All units start at boot. Before each of them starts,
+The Rust services need `nats-leaf` (`Requires=`), so stopping the NATS
+server stops them too. All units start at boot. Before the streamer, archiver and exporter start,
 the drop-in `10-nats-ready.conf` runs `wait-for-local-nats`, which waits up to
 600 seconds for local JetStream to report healthy; a service shown as
 `activating (start-pre)` is waiting there. `systemctl cat avena-archiver`
@@ -85,6 +86,16 @@ subject changes, the existing consumer is left as it is and a consumer named
 answers each request with CSV read from the Parquet archive. It opens no TCP
 port in the normal (worker) mode.
 
+**camera-live** relays the box's camera to the webapp over NATS, through the
+leaf connection and central (see [Camera subjects](../reference/subjects.md#camera-subjects)).
+It reads the camera's RTSP URL from the detector's `/etc/avena-camera.env` and
+does nothing until someone opens the camera in the webapp. Then it runs ffmpeg,
+which copies the camera's H.264 sub stream (896 × 512 on the i69 cameras) into
+fragmented MP4 without re-encoding, about 1.5 to 3 Mbit/s over the leaf link.
+It stops ffmpeg 15 seconds after the last viewer leaves. The camera's 4K main
+stream is never read. It logs `Viewer arrived; starting` and
+`Nobody watching; stopped`.
+
 **Alloy** scrapes host metrics, the NATS exporter on port 7777 and the health
 textfile, and sends them to `prometheus.oats:9090`.
 
@@ -98,6 +109,7 @@ connection count.
 | Path | Contents |
 |---|---|
 | `/etc/avena-rs/` | Installed profile, one `*.env.json` per service, and `apt.creds` |
+| `/etc/avena-camera.env` | The camera's RTSP URL with its login (`AVENA_CAMERA_SOURCE`), shared by the detector and `avena-camera-live`; root only |
 | `/usr/local/libexec/avena-rs/` | Installed binaries and service scripts |
 | `/etc/systemd/system/avena-*` | The Avena-RS units, and `avena-*.service.d/10-nats-ready.conf` |
 | `/etc/containers/systemd/` | Quadlet container units, `nats-leaf.conf`, `config.alloy`, and `creds/leaf.creds` |

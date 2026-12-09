@@ -166,6 +166,18 @@ impl Source {
     }
 }
 
+/// Prefix of a box's camera subjects: `<root>.<site>.<box>.camera.video`, sanitized,
+/// with `unknown-site` and `unknown-box` for blank fields. The camera belongs to the
+/// box, so `camera` takes the source token's place. See the `camera` binary.
+///
+/// ```text
+/// avenars, i69, i69-mu1 -> avenars.i69.i69-mu1.camera.video
+/// ```
+pub fn camera_video(root: &str, site_id: &str, box_id: &str) -> String {
+    let token = |value: &str, fallback: &str| sanitize_token(if value.trim().is_empty() { fallback } else { value });
+    format!("{}.{}.{}.camera.video", token(root, "avenars"), token(site_id, "unknown-site"), token(box_id, "unknown-box"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +298,11 @@ mod tests {
         assert_eq!(pad_channel(3), "ch03");
         assert_eq!(pad_channel(120), "ch120");
         assert_eq!(pad_asset(1456), "1456");
+    }
+
+    #[test]
+    fn camera_subjects_sit_beside_the_sources() {
+        assert_eq!(camera_video("avenars", "i69", "I69 MU1"), "avenars.i69.i69-mu1.camera.video");
+        assert_eq!(camera_video("", " ", ""), "avenars.unknown-site.unknown-box.camera.video");
     }
 }

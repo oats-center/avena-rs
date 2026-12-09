@@ -57,6 +57,25 @@ The rules:
 - The message format, the low-pass filter and the timestamps are described
   under [View messages](data-formats.md#view-messages).
 
+## Camera subjects
+
+A box with a camera runs `avena-camera-live` (the rust-ljm `camera` binary),
+which relays it to the webapp over NATS. The camera belongs to the box, so
+`camera` takes the source's place: for box `i69-mu1` the subjects are under
+`avenars.i69.i69-mu1.camera.video`.
+
+| Subject | Direction | Carries |
+|---|---|---|
+| `….camera.video.info` | viewer to box, request | Answers `{"running": true\|false}`. The webapp shows its camera button when this answers; it does not start the camera |
+| `….camera.video.start` | viewer to box, request | Starts the relay, or keeps it running, for 15 s. The reply is several messages: the init segment (`Avena-Kind: init`, `Content-Type` with the codec), the fragments since the newest keyframe, and an end marker (`Avena-Kind: end` with `Avena-Seq`, or `Avena-Error`) |
+| `….camera.video.keepalive` | viewer to box | Keeps the relay running for another 15 s. The webapp sends one every 5 s while the camera is shown |
+| `….camera.video.frames` | box to viewers | One fragmented-MP4 fragment per frame, with `Avena-Seq` (counts up by one) and `Avena-Key: 1` on keyframes. After ffmpeg restarts, a new init segment (`Avena-Kind: init`) comes first |
+
+A viewer subscribes to `frames` before it sends `start`, plays the start
+reply, then the live fragments whose `Avena-Seq` is above the end marker's.
+After a missing fragment it waits for the next keyframe. Nothing is published
+while nobody watches, and JetStream captures none of it.
+
 ## Configuration keys
 
 Configuration is not published on a subject you subscribe to. It lives in the

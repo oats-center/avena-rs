@@ -78,8 +78,11 @@ Besides `ScopePlot`, the plot page uses two components.
   size estimate (indeterminate without one) and the bytes received. After a
   download that found no samples for some channels, or whose archive ended
   before the range did, it stays open and says so.
-- **`CameraView`** plays the camera stream beside the plot when the server
-  relays one.
+- **`CameraView`** plays the camera beside the plot: the box's camera over
+  NATS (`nats`, with `playNatsCamera`) when the box's `camera` service answers,
+  or the server's `/camera` (`src`, with `playLiveMp4`) when the server sets
+  `PUBLIC_CAMERA=1`. It stays close to live: more than 0.4 s behind it plays at
+  1.15× until caught up, and more than 1.5 s behind it jumps.
 
 ## DeviceSetup
 

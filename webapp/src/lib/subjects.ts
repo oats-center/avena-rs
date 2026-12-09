@@ -321,3 +321,24 @@ export function archiveExportRequestSubject(config: LabJackSubjectConfig): strin
   const { root, site, box, source } = sourceIdentity(config);
   return `${root}.${site}.${box}.${source}.export.request`;
 }
+
+/**
+ * Builds the prefix of a box's camera subjects, served by the `camera` service on the
+ * box (`rust-ljm/src/camera.rs`).
+ *
+ * The camera belongs to the box, so `camera` takes the source token's place. Tokens
+ * are sanitized like {@link liveLabJackChannelSubject}'s; a blank root, site or box
+ * becomes `avenars`, `unknown-site` or `unknown-box`.
+ *
+ * @param config - Any device config of the box.
+ * @returns `<root>.<site>.<box>.camera.video`, e.g. `avenars.i69.i69-mu1.camera.video`.
+ */
+export function cameraVideoPrefix(config: {
+  nats_subject?: string;
+  site_id?: string | null;
+  box_id?: string | null;
+}): string {
+  const token = (value: string | null | undefined, fallback: string) =>
+    sanitizeToken(value?.trim() ? value : fallback);
+  return `${token(config.nats_subject, "avenars")}.${token(config.site_id, "unknown-site")}.${token(config.box_id, "unknown-box")}.camera.video`;
+}
