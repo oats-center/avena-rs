@@ -1,7 +1,10 @@
 # Live camera relay over NATS (rust-ljm `camera` binary). Reads the camera only while
 # someone watches in the webapp. Installed by scripts/install-edge-services.sh on
 # boxes with /etc/avena-camera.env (the detector's file, which holds the camera's
-# RTSP URL as AVENA_CAMERA_SOURCE).
+# RTSP URL as AVENA_CAMERA_SOURCE). An optional /etc/avena-camera-live.env (root
+# only) can set CAMERA_SOURCE to a different stream for the live view, for example
+# the camera's own RTSP when the detector reads it through neolink, which adds
+# seconds of delay.
 [Unit]
 Description=Avena live camera relay over NATS
 Wants=network-online.target
@@ -14,6 +17,7 @@ User=user
 Group=user
 Environment=AVENA_CONFIG_DIR=/etc/avena-rs
 EnvironmentFile=/etc/avena-camera.env
+EnvironmentFile=-/etc/avena-camera-live.env
 ExecStart=/usr/local/libexec/avena-rs/avena-service-run.sh camera
 Restart=always
 RestartSec=5

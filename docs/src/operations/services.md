@@ -110,6 +110,7 @@ connection count.
 |---|---|
 | `/etc/avena-rs/` | Installed profile, one `*.env.json` per service, and `apt.creds` |
 | `/etc/avena-camera.env` | The camera's RTSP URL with its login (`AVENA_CAMERA_SOURCE`), shared by the detector and `avena-camera-live`; root only |
+| `/etc/avena-camera-live.env` | Optional: `CAMERA_SOURCE`, a different stream for the live view only (mu2: the camera's own RTSP, bypassing neolink); root only |
 | `/usr/local/libexec/avena-rs/` | Installed binaries and service scripts |
 | `/etc/systemd/system/avena-*` | The Avena-RS units, and `avena-*.service.d/10-nats-ready.conf` |
 | `/etc/containers/systemd/` | Quadlet container units, `nats-leaf.conf`, `config.alloy`, and `creds/leaf.creds` |

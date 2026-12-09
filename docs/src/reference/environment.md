@@ -85,7 +85,12 @@ must match the box's configuration exactly.
 ## camera
 
 The live camera relay, `avena-camera-live` (see [Camera subjects](subjects.md#camera-subjects)).
-Its unit reads `camera.env.json` and the detector's `/etc/avena-camera.env`.
+Its unit reads `camera.env.json`, the detector's `/etc/avena-camera.env`, and
+`/etc/avena-camera-live.env` when it exists (root only, mode 0600). Put
+`CAMERA_SOURCE` in the last one when the live view should read a different
+stream from the detector. On mu2 the detector reads the camera through neolink,
+which delays the picture by 4 to 6 seconds, so the live view reads the camera's
+own RTSP stream instead (about 1 second).
 
 | Variable | Default | Meaning |
 |---|---|---|
