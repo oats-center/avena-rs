@@ -1,5 +1,6 @@
 //! A Campbell Scientific datalogger (CR6) over PakBus/TCP: the BMP5 messages the
-//! `vwire` service needs, and nothing else.
+//! `vwire` service needs, and the DevConfig messages (PakCtrl) that read and change the
+//! logger's settings, such as its IP address (`cr6-settings`).
 //!
 //! [`Logger::connect`] opens TCP port 6785 and learns the logger's PakBus address from
 //! its first frame. After that each method is one BMP5 transaction (or a short series
@@ -357,12 +358,18 @@ impl Logger {
     /// Sends one BMP5 command and returns the response body after the message type
     /// and transaction number.
     async fn call(&mut self, message: u8, transaction: u8, body: &[u8]) -> Result<Vec<u8>> {
-        let packet = [&header(self.address, BMP5)[..], &[message, transaction], body].concat();
+        self.call_in(BMP5, message, transaction, body).await
+    }
+
+    /// Sends one command of `protocol` and returns the response body after the message
+    /// type and transaction number.
+    async fn call_in(&mut self, protocol: u8, message: u8, transaction: u8, body: &[u8]) -> Result<Vec<u8>> {
+        let packet = [&header(self.address, protocol)[..], &[message, transaction], body].concat();
         self.write(&packet).await?;
         let mut deadline = Instant::now() + RESPONSE_TIMEOUT;
         loop {
             let packet = self.next_packet(deadline).await?;
-            if packet.len() < 10 || packet[4] >> 4 != BMP5 || packet[9] != transaction {
+            if packet.len() < 10 || packet[4] >> 4 != protocol || packet[9] != transaction {
                 continue;
             }
             let (kind, rest) = (packet[8], &packet[10..]);
@@ -499,6 +506,58 @@ impl Logger {
         Ok(Duration::from_secs(r.u16().unwrap_or(0) as u64))
     }
 
+    /// Reads every DevConfig setting, in id order (several requests when the logger
+    /// says there are more).
+    pub async fn settings(&mut self) -> Result<Vec<Setting>> {
+        let mut settings: Vec<Setting> = Vec::new();
+        loop {
+            let mut body = self.security().to_vec();
+            if let Some(last) = settings.last() {
+                body.extend_from_slice(&(last.id + 1).to_be_bytes());
+            }
+            let tran = self.next_transaction();
+            let response = self.call_in(PAKCTRL, 0x0F, tran, &body).await?;
+            let (more, page) = parse_settings(&response)?;
+            let grew = !page.is_empty();
+            settings.extend(page);
+            if !more || !grew {
+                return Ok(settings);
+            }
+        }
+    }
+
+    /// Stages new values of DevConfig settings; they take effect after
+    /// [`Self::commit_settings`]. Fails unless the logger accepts every one.
+    pub async fn set_settings(&mut self, values: &[(u16, Vec<u8>)]) -> Result<()> {
+        let mut body = self.security().to_vec();
+        for (id, value) in values {
+            body.extend_from_slice(&id.to_be_bytes());
+            body.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            body.extend_from_slice(value);
+        }
+        let tran = self.next_transaction();
+        let response = self.call_in(PAKCTRL, 0x10, tran, &body).await?;
+        let mut r = Reader::new(&response);
+        let outcome = r.u8()?;
+        ensure!(outcome == 1, "settings refused (outcome {outcome})");
+        while !r.done() {
+            let (id, code) = (r.u16()?, r.u8()?);
+            ensure!(code == 1, "setting {id} refused (code {code}: 2 unknown, 3 malformed, 4 read-only)");
+        }
+        Ok(())
+    }
+
+    /// Ends a DevConfig session: `commit` saves the staged settings and restarts the
+    /// logger (its program restarts too); otherwise they are dropped.
+    pub async fn commit_settings(&mut self, commit: bool) -> Result<()> {
+        let body = [&self.security()[..], &[if commit { 1 } else { 2 }]].concat();
+        let tran = self.next_transaction();
+        let response = self.call_in(PAKCTRL, 0x13, tran, &body).await?;
+        let outcome = *response.first().ok_or_else(|| anyhow!("empty DevConfig control response"))?;
+        ensure!(outcome == 1, "DevConfig control refused (outcome {outcome})");
+        Ok(())
+    }
+
     /// Table definitions of the running program.
     pub async fn tables(&mut self) -> Result<Vec<Table>> {
         parse_tables(&self.receive_file(".TDF").await?)
@@ -526,6 +585,36 @@ impl Logger {
         let response = self.call(0x09, tran, &body).await?;
         decode_records(&response, table)
     }
+}
+
+/// One DevConfig setting as the logger reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setting {
+    pub id: u16,
+    pub read_only: bool,
+    /// Only part of the value came (it needs fragment reads, which are not implemented).
+    pub large: bool,
+    pub value: Vec<u8>,
+}
+
+/// Parses a DevConfig Get Settings response: whether more settings follow, and the
+/// settings in it.
+fn parse_settings(response: &[u8]) -> Result<(bool, Vec<Setting>)> {
+    let mut r = Reader::new(response);
+    let outcome = r.u8()?;
+    ensure!(outcome == 1, "settings read refused (outcome {outcome})");
+    r.u16()?; // device type
+    r.u8()?; // major version
+    r.u8()?; // minor version
+    let more = r.u8()? != 0;
+    let mut settings = Vec::new();
+    while !r.done() {
+        let id = r.u16()?;
+        let flags = r.u16()?;
+        let value = r.take((flags & 0x3FFF) as usize)?.to_vec();
+        settings.push(Setting { id, read_only: flags & 0x4000 != 0, large: flags & 0x8000 != 0, value });
+    }
+    Ok((more, settings))
 }
 
 /// Decodes a collect response for `table`.
@@ -571,6 +660,18 @@ mod tests {
         let mut corrupt = wire[1..wire.len() - 1].to_vec();
         corrupt[9] ^= 1;
         assert!(unframe(&corrupt).is_none());
+    }
+
+    #[test]
+    fn parses_devconfig_settings() {
+        // Outcome 1, device type, version 1.2, more; setting 5 (read-only, 4 bytes), setting 7 (2 bytes).
+        let body = [1, 0, 30, 1, 2, 1, 0, 5, 0x40, 4, 192, 168, 1, 13, 0, 7, 0, 2, 0xAB, 0xCD];
+        let (more, settings) = parse_settings(&body).unwrap();
+        assert!(more);
+        assert_eq!(settings.len(), 2);
+        assert_eq!((settings[0].id, settings[0].read_only, settings[0].value.as_slice()), (5, true, &[192, 168, 1, 13][..]));
+        assert_eq!((settings[1].id, settings[1].read_only, settings[1].value.as_slice()), (7, false, &[0xAB, 0xCD][..]));
+        assert!(parse_settings(&[2]).is_err());
     }
 
     #[test]

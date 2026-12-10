@@ -6,6 +6,7 @@ import {
     findSensorType,
     inputName,
     inputSummary,
+    isSdi12,
     isVwire,
     newLabJackConfig,
     newVwireConfig,
@@ -653,7 +654,7 @@ describe('vibrating-wire devices', () => {
     });
 
     it('accepts a valid device', () => {
-        expect(validateConfig(device(), [])).toEqual({});
+        expect(validateConfig(device(), []), []).toEqual({});
         expect(validateConfig(newVwireConfig(), [])).toMatchObject({ logger: 'Logger address is required' });
     });
 
@@ -665,5 +666,45 @@ describe('vibrating-wire devices', () => {
         expect(errors({ channels_enabled: [0, 8] }).channels_enabled).toBe('VW9 is beyond the modules');
         expect(errors({ channels_enabled: [108] }).channels_enabled).toBe('T9 is beyond the modules');
         expect(errors({ vwire: { logger: 'cr6', modules: [20], sweeps: { '2': [1000, 800] } } }).sweeps).toContain('VW3');
+    });
+});
+
+describe('SDI-12 devices', () => {
+    /** A valid SDI-12 config (one TEROS, read every minute) with `patch` merged into its sensor settings. */
+    const device = (patch: Record<string, unknown> = {}) =>
+        normalizeLabJackConfig({
+            labjack_name: 'Soil',
+            asset_number: 4001,
+            source_type: 'sdi12',
+            nats_stream: 'sdi12',
+            sensor_settings: {
+                scan_rate_hz: 1 / 60,
+                channels_enabled: [0, 1],
+                sdi12: { port: '/dev/ttyACM0', sensors: ['0'] },
+                ...patch
+            }
+        })!;
+
+    it('keeps the sdi12 block through a save', () => {
+        const c = device();
+        expect(c.source_type).toBe('sdi12');
+        expect(c.max_channels).toBe(3);
+        expect(c.sensor_settings.sdi12).toEqual({ port: '/dev/ttyACM0', sensors: ['0'] });
+        expect(isSdi12(normalizeLabJackConfig(c)!.sensor_settings)).toBe(true);
+        expect(isSdi12(newLabJackConfig().sensor_settings)).toBe(false);
+    });
+
+    it('names each value of each sensor', () => {
+        const s = device({ sdi12: { port: 'p', sensors: ['0', 'a'] } }).sensor_settings;
+        expect([inputName(s, 0), inputName(s, 1), inputName(s, 5)]).toEqual(['S0 raw', 'S0 temp', 'Sa EC']);
+        expect([rawUnit(s, 0), rawUnit(s, 4)]).toEqual(['counts', '°C']);
+        expect(inputSummary(s)).toBe('2 × SDI-12');
+    });
+
+    it('validates the bus, the interval and the channels', () => {
+        expect(validateConfig(device(), [])).toEqual({});
+        expect(validateConfig(device({ sdi12: { port: '', sensors: ['0', '0'] } }), [])).toMatchObject({ port: expect.any(String), sensors: expect.any(String) });
+        expect(validateConfig(device({ scan_rate_hz: 2 }), [])).toHaveProperty('scan_rate_hz');
+        expect(validateConfig(device({ channels_enabled: [3] }), [])).toHaveProperty('channels_enabled');
     });
 });

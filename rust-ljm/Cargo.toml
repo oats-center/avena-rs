@@ -26,6 +26,7 @@ arrow-array = "56.1.0"
 arrow-schema = "56.1.0"
 uuid = { version = "1.11.0", features = ["v4"] }
 axum = { version = "0.7.5", features = ["ws", "macros"] }
+serialport = { version = "4.7", default-features = false }
 
 [features]
 # Default: use runtime loading so builds do not depend on platform-specific linker paths.
@@ -44,6 +45,14 @@ path = "src/main.rs"
 [[bin]]
 name = "vwire"
 path = "src/vwire.rs"
+
+[[bin]]
+name = "cr6-settings"
+path = "src/cr6_settings.rs"
+
+[[bin]]
+name = "sdi12"
+path = "src/sdi12.rs"
 
 [[bin]]
 name = "camera"

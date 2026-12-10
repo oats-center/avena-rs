@@ -14,6 +14,7 @@ and where its files live. Use it to tell a real fault from normal behavior.
 | `avena-archiver.service` | Rust binary | active (running) | on failure |
 | `avena-exporter.service` | Rust binary | active (running) | on failure |
 | `avena-camera-live.service` | Rust binary, boxes with a camera only | active (running) | always |
+| `avena-source@<binary>.<id>.service` | Rust binary, one per service of each [extra device](../reference/profile.md#extra_sources) (`vwire`/`sdi12`, `archiver`, `exporter`) | active (running) | on failure |
 | `avena-health-metrics.timer` | systemd timer, every 15 s | active (waiting) | |
 | `avena-health-metrics.service` | shell script, oneshot | inactive between runs | |
 

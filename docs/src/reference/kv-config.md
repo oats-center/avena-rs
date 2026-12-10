@@ -53,10 +53,10 @@ the box is set up.
 | `max_channels` | integer | Number of analog inputs the webapp offers. The streamer does not use it. |
 | `site_id` | string | Site name, the first token of every subject. |
 | `box_id` | string | Edge node name, the second token. |
-| `source_type` | string | Kind of source: `labjack`, or `vwire` for a [vibrating-wire device](#vibrating-wire-devices). |
+| `source_type` | string | Kind of source: `labjack`, `vwire` for a [vibrating-wire device](#vibrating-wire-devices), or `sdi12` for an [SDI-12 device](#sdi-12-devices). |
 | `source_id` | string | Name of this LabJack in subjects, the third token. |
 | `nats_subject` | string | Subject root, `avenars`. |
-| `nats_stream` | string | JetStream stream holding the live samples: `labjacks`, `vwire` for a vibrating-wire device. |
+| `nats_stream` | string | JetStream stream holding the live samples: `labjacks`, `vwire` for a vibrating-wire device, `sdi12` for an SDI-12 device. |
 | `rotate_secs` | integer | Length of an archive file's time window, in seconds. Files cover aligned windows, so 300 gives :00 to :05, :05 to :10, and so on. Changing it restarts the stream. |
 | `sensor_settings` | object | What to record, below. |
 
@@ -138,6 +138,25 @@ enabled channels replaces the program (the logger pauses for a few seconds while
 it compiles). It keeps the CR6 clock within 50 ms of the box's. The CR6 buffers
 about two hours of records at 100 Hz, and after a restart the service publishes
 what it missed.
+
+## SDI-12 devices
+
+A document with `source_type` `sdi12` describes SDI-12 sensors (METER TEROS 11
+or 12 soil probes) on one bus, driven by an Arduino running the `sdi12-arduino`
+sketch on the box's USB. The `sdi12` service reads them instead of the streamer.
+
+| Field | Meaning |
+|---|---|
+| `sensor_settings.sdi12.port` | Serial device of the Arduino, best its `/dev/serial/by-id/...` path, which survives replugging. |
+| `sensor_settings.sdi12.sensors` | SDI-12 address of each sensor (one letter or digit), in channel order. Sensors on one bus need different addresses. |
+| `scan_rate_hz` | Readings per second, at most 1; a TEROS is normally read every minute (`0.016667`). The webapp shows it as an interval in seconds. Readings start on whole multiples of the interval. |
+| `channels_enabled` | Channel `3s + k` is value `k` of sensor `s`: 0 the raw water content (counts), 1 the temperature (°C), 2 the bulk electrical conductivity (µS/cm, TEROS 12 only). |
+| `gains`, `scans_per_read` | Not used. |
+
+A sensor that does not answer is published as NaN for that reading; the
+service restarts when none answers. METER's mineral-soil calibration for the
+TEROS 11 and 12 is the linear calibration `a` 0.0003879, `b` −0.6956, giving
+m³/m³.
 
 ## Calibrations
 

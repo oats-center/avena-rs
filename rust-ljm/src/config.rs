@@ -50,7 +50,7 @@ pub struct DeviceConfig {
     pub site_id: Option<String>,
     #[serde(default)]
     pub box_id: Option<String>,
-    /// `labjack` (or absent) or `vwire`.
+    /// `labjack` (or absent), `vwire` or `sdi12`.
     #[serde(default)]
     pub source_type: Option<String>,
     #[serde(default)]
@@ -87,6 +87,9 @@ pub struct SensorSettings {
     /// Present for a vibrating-wire device.
     #[serde(default)]
     pub vwire: Option<VwireSettings>,
+    /// Present for an SDI-12 device.
+    #[serde(default)]
+    pub sdi12: Option<Sdi12Settings>,
 }
 
 fn default_scans_per_read() -> i32 {
@@ -111,6 +114,23 @@ pub struct VwireSettings {
     #[serde(default)]
     pub sweeps: HashMap<String, [f64; 2]>,
 }
+
+/// SDI-12 settings: the serial bridge (an Arduino running `sdi12-arduino`) and the
+/// sensors on its bus.
+///
+/// Channel `3 * s + k` is value `k` of sensor `sensors[s]`: for a METER TEROS 11/12,
+/// `k` 0 is the raw water content (counts), 1 the temperature (degrees C) and 2 the
+/// bulk electrical conductivity (uS/cm, TEROS 12 only).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Sdi12Settings {
+    /// Serial device of the bridge, best a `/dev/serial/by-id/...` path.
+    pub port: String,
+    /// SDI-12 address of each sensor (`0`-`9`, `a`-`z`, `A`-`Z`), in channel order.
+    pub sensors: Vec<String>,
+}
+
+/// Channels per SDI-12 sensor.
+pub const SDI12_VALUES_PER_SENSOR: u8 = 3;
 
 /// Gauge inputs per VWIRE 305.
 pub const GAUGES_PER_MODULE: u8 = 8;
@@ -414,6 +434,17 @@ mod tests {
         assert_eq!(v.sweep(3), [900.0, 2000.0]);
         assert_eq!(v.sweep(4), DEFAULT_SWEEP_HZ);
         assert_eq!(v.gauge_channels().collect::<Vec<_>>(), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parses_sdi12_settings() {
+        let doc = LABJACK.replace(
+            r#""labjack_on_off": true,"#,
+            r#""labjack_on_off": true, "sdi12": {"port": "/dev/ttyACM0", "sensors": ["0", "1"]},"#,
+        );
+        let c = DeviceConfig::parse(doc.as_bytes()).unwrap();
+        assert_eq!(c.sensor_settings.sdi12.unwrap().sensors, ["0", "1"]);
+        assert!(DeviceConfig::parse(LABJACK.as_bytes()).unwrap().sensor_settings.sdi12.is_none());
     }
 
     #[test]

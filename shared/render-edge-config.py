@@ -235,6 +235,41 @@ def exporter_env(config: dict) -> dict:
     }
 
 
+def extra_source_files(config: dict) -> dict:
+    """Files of the profile's `extra_sources` (a CR6 vibrating-wire logger, an SDI-12
+    bus), each recorded by its own reader, archiver and exporter (systemd units
+    `avena-source@<binary>.<id>`): `<binary>.<id>.env.json` per service and
+    `<id>-kv.generated.json`, its initial device config."""
+    files = {}
+    base = {"env": archiver_env(config)["env"]}
+    for extra in config.get("extra_sources", []):
+        kind, sid = extra["type"], extra["id"]
+        if kind not in ("vwire", "sdi12"):
+            raise SystemExit(f"extra_sources: unknown type {kind!r} (vwire or sdi12)")
+        key = extra.get("kv_key") or f'{config["site_id"]}.{config["box_id"]}.{sid}.config'
+        ident = {"SOURCE_TYPE": kind, "SOURCE_ID": sid, "CFG_KEY": key}
+        for binary, env in (
+            (kind, {k: v for k, v in streamer_env(config)["env"].items() if not k.startswith(("LABJACK_", "STREAMER_")) and k != "ASSET_NUMBER"}),
+            ("archiver", base["env"]),
+            ("exporter", exporter_env(config)["env"]),
+        ):
+            files[f"{binary}.{sid}.env.json"] = {"env": {**env, **ident}}
+        files[f"{sid}-kv.generated.json"] = {
+            "labjack_name": extra["name"],
+            "asset_number": extra["asset_number"],
+            "max_channels": extra.get("max_channels", len(extra["sensor_settings"]["channels_enabled"])),
+            "site_id": config["site_id"],
+            "box_id": config["box_id"],
+            "source_type": kind,
+            "source_id": sid,
+            "nats_subject": config["nats"]["root_subject"],
+            "nats_stream": extra.get("stream", kind),
+            "rotate_secs": extra.get("rotate_secs", 300),
+            "sensor_settings": extra["sensor_settings"],
+        }
+    return files
+
+
 def render_nats_leaf_container(config: dict, repo: Path) -> str:
     """The leaf server's Quadlet unit, with its JetStream store at `paths.nats_dir`
     (default /home/user/nats)."""
@@ -243,6 +278,31 @@ def render_nats_leaf_container(config: dict, repo: Path) -> str:
     return template.replace(
         "Volume=/home/user/nats:/var/lib/nats:Z", f"Volume={nats_dir}:/var/lib/nats:Z"
     )
+
+
+def render_config_alloy(config: dict, repo: Path) -> str:
+    """Alloy's config: shared/config.alloy, plus a scrape of the WattDog daemon at
+    `monitoring.wattdog` (host:port, normally on the PiKVM) when the profile sets it."""
+    alloy = (repo / "shared/config.alloy").read_text(encoding="utf-8")
+    wattdog = config.get("monitoring", {}).get("wattdog")
+    if not wattdog:
+        return alloy
+    return alloy + f"""
+// WattDog (battery monitor over Bluetooth, on the PiKVM): its PowerMon readings
+// and state, from the profile's monitoring.wattdog.
+prometheus.scrape "wattdog" {{
+  targets = [{{
+    __address__ = "{wattdog}",
+    job         = "avena-rs",
+    instance    = sys.env("NODE_NAME"),
+    server      = sys.env("NODE_NAME"),
+    service     = "wattdog",
+  }}]
+  scrape_interval = "15s"
+  scrape_timeout  = "10s"
+  forward_to = [prometheus.remote_write.oats.receiver]
+}}
+"""
 
 
 def camera_env(config: dict) -> dict:
@@ -341,21 +401,25 @@ def main():
         write_text(output / "nats-leaf.conf", render_nats_leaf(config, display_config_path))
         write_text(output / "alloy.container", render_alloy_container(config, display_config_path))
         write_text(output / "nats-leaf.container", render_nats_leaf_container(config, repo))
+        write_text(output / "config.alloy", render_config_alloy(config, repo))
         write_json(output / "streamer.env.json", streamer_env(config))
         write_json(output / "archiver.env.json", archiver_env(config))
         write_json(output / "exporter.env.json", exporter_env(config))
         write_json(output / "camera.env.json", camera_env(config))
         write_json(output / "labjack-kv.generated.json", labjack_kv_config(config))
+        for name, value in extra_source_files(config).items():
+            write_json(output / name, value)
         rendered = [
             output / "nats-leaf.conf",
             output / "alloy.container",
             output / "nats-leaf.container",
+            output / "config.alloy",
             output / "streamer.env.json",
             output / "archiver.env.json",
             output / "exporter.env.json",
             output / "camera.env.json",
             output / "labjack-kv.generated.json",
-        ]
+        ] + [output / name for name in extra_source_files(config)]
     else:
         write_text(
             repo / "shared/nats-leaf.conf",

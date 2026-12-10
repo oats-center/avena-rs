@@ -30,6 +30,8 @@ mod calibration;
 mod config;
 mod crbasic;
 mod nats_config;
+// Each binary uses a different part of the PakBus client.
+#[allow(dead_code)]
 mod pakbus;
 mod service;
 mod subjects;

@@ -1,0 +1,248 @@
+{
+  "site_id": "i65",
+  "box_id": "i65-north",
+  "source": {
+    "type": "labjack",
+    "id": "i65-lj2"
+  },
+  "nats": {
+    "root_subject": "avenars",
+    "local_servers": "nats://127.0.0.1:4222",
+    "config_servers": "nats://nats1.oats:4222,nats://nats2.oats:4222",
+    "config_jetstream_domain": "",
+    "leaf_server_name": "i65-north-leaf",
+    "leaf_listen": "127.0.0.1:4222",
+    "monitor_listen": "127.0.0.1:8222",
+    "jetstream_domain": "edge-i65-north",
+    "jetstream_store_dir": "/var/lib/nats/jetstream",
+    "leaf_credentials_path": "/etc/nats/creds/leaf.creds",
+    "leaf_remotes": [
+      "nats://nats1.oats:7422",
+      "nats://nats2.oats:7422"
+    ],
+    "stream_max_bytes": 100000000000,
+    "kv_bucket": "avenabox",
+    "kv_key": "i65.i65-north.i65-lj2.config",
+    "stream_name": "labjacks"
+  },
+  "paths": {
+    "rust_creds_file": "/etc/avena-rs/apt.creds",
+    "output_dir": "/data/avena/outputs",
+    "parquet_dir": "/data/avena/parquet",
+    "exporter_http_url": "http://127.0.0.1:9001",
+    "nats_dir": "/data/nats"
+  },
+  "labjack": {
+    "name": "I65-North",
+    "asset_number": 1004,
+    "max_channels": 14,
+    "ip": "192.168.1.12",
+    "serial": "ANY",
+    "identifier": "",
+    "usb_id": "ANY",
+    "open_order": "ethernet",
+    "rotate_secs": 300,
+    "sensor_settings": {
+      "scans_per_read": 100,
+      "scan_rate_hz": 500,
+      "channels_enabled": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ],
+      "gains": 1,
+      "data_formats": [
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage"
+      ],
+      "measurement_units": [
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V",
+        "V"
+      ],
+      "labjack_on_off": true,
+      "calibrations": {
+        "0": {
+          "type": "identity"
+        },
+        "1": {
+          "type": "identity"
+        },
+        "2": {
+          "type": "identity"
+        },
+        "3": {
+          "type": "identity"
+        },
+        "4": {
+          "type": "identity"
+        },
+        "5": {
+          "type": "identity"
+        },
+        "6": {
+          "type": "identity"
+        },
+        "7": {
+          "type": "identity"
+        },
+        "8": {
+          "type": "identity"
+        },
+        "9": {
+          "type": "identity"
+        },
+        "10": {
+          "type": "identity"
+        },
+        "11": {
+          "type": "identity"
+        },
+        "12": {
+          "type": "identity"
+        },
+        "13": {
+          "type": "identity"
+        }
+      }
+    }
+  },
+  "service_user": "avena",
+  "monitoring": {
+    "wattdog": "192.168.1.11:9107"
+  },
+  "extra_sources": [
+    {
+      "type": "vwire",
+      "id": "i65-vw1",
+      "name": "I65-VW",
+      "asset_number": 3002,
+      "max_channels": 8,
+      "stream": "vwire",
+      "rotate_secs": 300,
+      "sensor_settings": {
+        "scan_rate_hz": 100,
+        "scans_per_read": 1,
+        "channels_enabled": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "gains": 1,
+        "labjack_on_off": true,
+        "calibrations": {
+          "0": {
+            "type": "identity"
+          },
+          "1": {
+            "type": "identity"
+          },
+          "2": {
+            "type": "identity"
+          },
+          "3": {
+            "type": "identity"
+          },
+          "4": {
+            "type": "identity"
+          },
+          "5": {
+            "type": "identity"
+          },
+          "6": {
+            "type": "identity"
+          },
+          "7": {
+            "type": "identity"
+          }
+        },
+        "vwire": {
+          "logger": "192.168.1.13",
+          "modules": [
+            20
+          ]
+        }
+      }
+    },
+    {
+      "type": "sdi12",
+      "id": "i65-sdi1",
+      "name": "I65-North-Soil",
+      "asset_number": 4001,
+      "max_channels": 3,
+      "stream": "sdi12",
+      "rotate_secs": 3600,
+      "sensor_settings": {
+        "scan_rate_hz": 0.016667,
+        "scans_per_read": 1,
+        "channels_enabled": [
+          0,
+          1
+        ],
+        "gains": 1,
+        "labjack_on_off": true,
+        "calibrations": {
+          "0": {
+            "type": "linear",
+            "a": 0.0003879,
+            "b": -0.6956,
+            "unit": "m\u00b3/m\u00b3"
+          },
+          "1": {
+            "type": "identity",
+            "unit": "\u00b0C"
+          }
+        },
+        "channel_names": {
+          "0": "T11 VWC",
+          "1": "T11 temp"
+        },
+        "sdi12": {
+          "port": "/dev/serial/by-id/usb-Arduino_LLC_Arduino_Nano_Every_928CA97F515453484D202020FF0A272C-if00",
+          "sensors": [
+            "0"
+          ]
+        }
+      }
+    }
+  ]
+}

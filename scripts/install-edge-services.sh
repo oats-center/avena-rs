@@ -74,7 +74,7 @@ cd "$REPO_ROOT"
   --output-dir "$BUNDLE_REL"
 
 cargo build --manifest-path rust-ljm/Cargo.toml --release \
-  --bin streamer --bin archiver --bin exporter --bin camera
+  --bin streamer --bin archiver --bin exporter --bin camera --bin vwire --bin sdi12
 
 sudo install -d -m 0755 /etc/avena-rs
 sudo install -d -m 0755 /usr/local/libexec/avena-rs
@@ -95,7 +95,7 @@ sudo install -m 0755 \
 sudo install -m 0755 \
   "$REPO_ROOT/scripts/wait-for-local-nats.sh" \
   /usr/local/libexec/avena-rs/wait-for-local-nats
-for binary in streamer archiver exporter camera; do
+for binary in streamer archiver exporter camera vwire sdi12; do
   sudo install -m 0755 \
     "$REPO_ROOT/rust-ljm/target/release/$binary" \
     "/usr/local/libexec/avena-rs/$binary"
@@ -113,10 +113,12 @@ install_unit avena-health-metrics.service
 sudo install -m 0644 \
   "$REPO_ROOT/shared/systemd/avena-health-metrics.timer" \
   /etc/systemd/system/avena-health-metrics.timer
-sudo install -m 0644 "$REPO_ROOT/shared/config.alloy" \
+sudo install -m 0644 "$BUNDLE/config.alloy" \
   /etc/containers/systemd/config.alloy
 sudo install -m 0644 "$BUNDLE/alloy.container" \
   /etc/containers/systemd/alloy.container
+sudo install -m 0644 "$REPO_ROOT/shared/alloy.volume" \
+  /etc/containers/systemd/alloy.volume
 
 # The live camera relay, on boxes with a camera: its URL is in the camera
 # detector's /etc/avena-camera.env or in /etc/avena-camera-live.env.
@@ -126,8 +128,29 @@ if sudo test -s /etc/avena-camera.env || sudo test -s /etc/avena-camera-live.env
   install_unit avena-camera-live.service
 fi
 
+# Extra devices (profile `extra_sources`): a reader, an archiver and an exporter
+# each, as instances `<binary>.<source id>` of avena-source@.service.
+EXTRA_UNITS=()
+while read -r kind sid; do
+  [[ -n "$sid" ]] || continue
+  for binary in "$kind" archiver exporter; do
+    sudo install -m 0644 "$BUNDLE/$binary.$sid.env.json" "/etc/avena-rs/$binary.$sid.env.json"
+    EXTRA_UNITS+=("avena-source@$binary.$sid.service")
+  done
+done < <(jq -r '.extra_sources[]? | "\(.type) \(.id)"' "$PROFILE")
+if [[ ${#EXTRA_UNITS[@]} -gt 0 ]]; then
+  install_unit avena-source@.service
+  sudo install -d -m 0755 /etc/systemd/system/avena-source@.service.d
+  sudo install -m 0644 \
+    "$REPO_ROOT/shared/systemd/10-nats-ready.conf" \
+    /etc/systemd/system/avena-source@.service.d/10-nats-ready.conf
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable avena-streamer avena-archiver avena-exporter
+if [[ ${#EXTRA_UNITS[@]} -gt 0 ]]; then
+  sudo systemctl enable "${EXTRA_UNITS[@]}"
+fi
 if [[ "$HAS_CAMERA" == true ]]; then
   sudo systemctl enable avena-camera-live
 fi
@@ -137,6 +160,9 @@ if [[ "$START_SERVICES" == true ]]; then
   sudo systemctl restart avena-streamer
   sudo systemctl restart avena-archiver avena-exporter
   sudo systemctl restart alloy
+  if [[ ${#EXTRA_UNITS[@]} -gt 0 ]]; then
+    sudo systemctl restart "${EXTRA_UNITS[@]}"
+  fi
   if [[ "$HAS_CAMERA" == true ]]; then
     sudo systemctl restart avena-camera-live
   fi

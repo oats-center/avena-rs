@@ -67,6 +67,39 @@ export interface SensorSettings {
     channel_names?: Record<string, string>;
     /** Present exactly on a vibrating-wire device. */
     vwire?: VwireSettings;
+    /** Present exactly on an SDI-12 device. */
+    sdi12?: Sdi12Settings;
+}
+
+/**
+ * The bridge and sensors of an SDI-12 device (read by `rust-ljm/src/sdi12.rs`). Channel
+ * `3 * s + k` is value `k` of sensor `sensors[s]`: for a METER TEROS 11/12 the raw water
+ * content, the temperature (°C) and the bulk EC (µS/cm, TEROS 12 only).
+ */
+export interface Sdi12Settings {
+    /** Serial device of the Arduino bridge, best a `/dev/serial/by-id/...` path. */
+    port: string;
+    /** SDI-12 address of each sensor, in channel order. */
+    sensors: string[];
+}
+
+/** Channels per SDI-12 sensor. */
+export const SDI12_VALUES = 3;
+/** Name suffix of each value of an SDI-12 sensor. */
+const SDI12_LABELS = ["raw", "temp", "EC"] as const;
+/** Raw unit of each value of an SDI-12 sensor. */
+const SDI12_UNITS = ["counts", "°C", "µS/cm"] as const;
+/** Slowest and fastest SDI-12 readings, seconds apart. */
+export const SDI12_INTERVAL_LIMITS_S: readonly [number, number] = Object.freeze([1, 86400]) as unknown as readonly [number, number];
+
+/** Whether settings belong to an SDI-12 device. */
+export function isSdi12(s: { sdi12?: unknown } | null | undefined): boolean {
+    return !!s?.sdi12;
+}
+
+/** Channels of an SDI-12 device (3 per sensor); 0 otherwise. */
+export function sdi12Count(s: { sdi12?: Sdi12Settings } | null | undefined): number {
+    return (s?.sdi12?.sensors.length ?? 0) * SDI12_VALUES;
 }
 
 /** The CR6 of a vibrating-wire device and its VWIRE 305 modules. */
@@ -102,24 +135,31 @@ export function gaugeCount(s: { vwire?: VwireSettings } | null | undefined): num
  * Name of a device input: `AIN<n>` on a LabJack; on a vibrating-wire device `VW<n>` for
  * a gauge and `T<n>` for its thermistor, counted from 1 like the module's inputs.
  */
-export function inputName(s: { vwire?: unknown } | null | undefined, channel: number): string {
+export function inputName(s: { vwire?: unknown; sdi12?: Sdi12Settings } | null | undefined, channel: number): string {
+    if (s?.sdi12) {
+        const sensor = s.sdi12.sensors[Math.floor(channel / SDI12_VALUES)] ?? "?";
+        return `S${sensor} ${SDI12_LABELS[channel % SDI12_VALUES]}`;
+    }
     if (!isVwire(s)) return `AIN${channel}`;
     return channel >= TEMPERATURE_OFFSET ? `T${channel - TEMPERATURE_OFFSET + 1}` : `VW${channel + 1}`;
 }
 
 /** Unit of an input's raw values: `V` on a LabJack, `Hz` for a gauge, `°C` for a thermistor. */
-export function rawUnit(s: { vwire?: unknown } | null | undefined, channel: number): string {
+export function rawUnit(s: { vwire?: unknown; sdi12?: unknown } | null | undefined, channel: number): string {
+    if (isSdi12(s)) return SDI12_UNITS[channel % SDI12_VALUES];
     if (!isVwire(s)) return RAW_UNIT;
     return channel >= TEMPERATURE_OFFSET ? "°C" : "Hz";
 }
 
 /** What a device's inputs are, for its summary line: the LabJack's input range, or the VWIRE 305 count. */
-export function inputSummary(s: Pick<SensorSettings, "gains" | "vwire">): string {
+export function inputSummary(s: Pick<SensorSettings, "gains" | "vwire" | "sdi12">): string {
+    if (s.sdi12) return `${s.sdi12.sensors.length} × SDI-12`;
     return s.vwire ? `${s.vwire.modules.length} × VWIRE 305` : inputRange(s.gains);
 }
 
 /** Sensor type of an input with no calibration: `voltage`, `frequency` or `temperature`. */
-function rawFormat(s: { vwire?: unknown } | null | undefined, channel: number): string {
+function rawFormat(s: { vwire?: unknown; sdi12?: unknown } | null | undefined, channel: number): string {
+    if (isSdi12(s)) return "custom";
     if (!isVwire(s)) return "voltage";
     return channel >= TEMPERATURE_OFFSET ? "temperature" : "frequency";
 }
@@ -127,6 +167,12 @@ function rawFormat(s: { vwire?: unknown } | null | undefined, channel: number): 
 /** Sweep of a gauge channel, Hz. */
 export function sweepOf(v: VwireSettings, channel: number): [number, number] {
     return v.sweeps?.[String(channel)] ?? [SWEEP_LIMITS_HZ[0], SWEEP_LIMITS_HZ[1]];
+}
+
+/** Cleans an `sdi12` block: a string port and the sensor addresses as trimmed strings. */
+function normalizeSdi12(raw: any): Sdi12Settings {
+    const sensors = Array.isArray(raw?.sensors) ? raw.sensors.map((a: unknown) => String(a).trim()).filter(Boolean) : [];
+    return { port: typeof raw?.port === "string" ? raw.port : "", sensors };
 }
 
 /**
@@ -219,7 +265,8 @@ export function normalizeSensorSettings(rawSensor: any): SensorSettings {
             rawSensor?.calibrations && typeof rawSensor.calibrations === "object" ? rawSensor.calibrations : {},
         filters: normalizeFilterMap(rawSensor?.filters),
         channel_names: normalizeNames(rawSensor?.channel_names),
-        ...(rawSensor?.vwire && { vwire: normalizeVwire(rawSensor.vwire) })
+        ...(rawSensor?.vwire && { vwire: normalizeVwire(rawSensor.vwire) }),
+        ...(rawSensor?.sdi12 && { sdi12: normalizeSdi12(rawSensor.sdi12) })
     };
     return withChannels(base, channelsOf(base));
 }
@@ -250,18 +297,23 @@ export function normalizeSensorSettings(rawSensor: any): SensorSettings {
 export function normalizeLabJackConfig(raw: any): LabJackConfig | null {
     if (!raw || typeof raw !== "object") return null;
 
-    const { vwire: rawVwire, ...rawSensor } = raw.sensor_settings ?? {};
+    const { vwire: rawVwire, sdi12: rawSdi12, ...rawSensor } = raw.sensor_settings ?? {};
     const vwire = raw.source_type === "vwire" || !!rawVwire;
-    const sensor_settings = normalizeSensorSettings(vwire ? { ...rawSensor, vwire: rawVwire ?? {} } : rawSensor);
+    const sdi12 = !vwire && (raw.source_type === "sdi12" || !!rawSdi12);
+    const sensor_settings = normalizeSensorSettings(
+        vwire ? { ...rawSensor, vwire: rawVwire ?? {} } : sdi12 ? { ...rawSensor, sdi12: rawSdi12 ?? {} } : rawSensor
+    );
     return {
         labjack_name: raw.labjack_name ?? "unknown",
         asset_number: Number(raw.asset_number ?? 0),
         max_channels: vwire
             ? gaugeCount(sensor_settings)
+            : sdi12
+            ? sdi12Count(sensor_settings)
             : Math.max(Number(raw.max_channels ?? 8), ...sensor_settings.channels_enabled.map((ch) => ch + 1)),
         site_id: raw.site_id ?? "",
         box_id: raw.box_id ?? "",
-        source_type: vwire ? "vwire" : raw.source_type ?? "labjack",
+        source_type: vwire ? "vwire" : sdi12 ? "sdi12" : raw.source_type ?? "labjack",
         source_id: raw.source_id ?? raw.labjack_name ?? "",
         nats_subject: raw.nats_subject ?? "avenars",
         nats_stream: raw.nats_stream ?? "labjacks",
@@ -599,6 +651,7 @@ export function validateConfig(c: LabJackConfig, others: Iterable<LabJackConfig>
         if (!ok) errors[field] ??= message;
     };
     if (s.vwire) return validateVwire(c, s.vwire, errors, need);
+    if (s.sdi12) return validateSdi12(c, s.sdi12, errors, need);
     const beyond = s.channels_enabled.filter((ch) => ch >= c.max_channels);
     const missingUnit = channelsMissingUnit(s);
     const count = s.channels_enabled.length;
@@ -618,6 +671,42 @@ export function validateConfig(c: LabJackConfig, others: Iterable<LabJackConfig>
     need("gains", maxRate !== null, "Gain 1000 supports one channel");
     need("channels_enabled", s.channels_enabled.length > 0, "At least one channel must be enabled");
     need("calibration_units", missingUnit.length === 0, `Choose the unit of the calibration on channel ${missingUnit.join(", ")}.`);
+    return errors;
+}
+
+/**
+ * The SDI-12 part of {@link validateConfig}: what `rust-ljm/src/sdi12.rs` needs. A bridge
+ * port; one to ten sensors, each a single letter or digit and none twice; one reading
+ * every {@link SDI12_INTERVAL_LIMITS_S} seconds; every enabled channel a value of a
+ * listed sensor; and the common identity fields.
+ */
+function validateSdi12(
+    c: LabJackConfig,
+    v: Sdi12Settings,
+    errors: Record<string, string>,
+    need: (field: string, ok: boolean, message: string) => void
+): Record<string, string> {
+    const s = c.sensor_settings;
+    const interval = 1 / s.scan_rate_hz;
+    const outside = s.channels_enabled.filter((ch) => ch >= sdi12Count(s));
+    need("labjack_name", (c.labjack_name ?? "").trim() !== "", "Name is required");
+    need("asset_number", c.asset_number > 0, "Asset number must be greater than 0");
+    need("rotate_secs", c.rotate_secs > 0, "Rotate seconds must be greater than 0");
+    need("nats_subject", (c.nats_subject ?? "").trim() !== "", "NATS subject is required");
+    need("nats_stream", (c.nats_stream ?? "").trim() !== "", "NATS stream is required");
+    need("port", v.port.trim() !== "", "Serial port is required");
+    need("sensors", v.sensors.length > 0 && v.sensors.length <= 10, "List one to ten sensor addresses");
+    need("sensors", v.sensors.every((a) => /^[0-9a-zA-Z]$/.test(a)), "Sensor addresses are one letter or digit");
+    need("sensors", new Set(v.sensors).size === v.sensors.length, "A sensor address is listed twice");
+    need(
+        "scan_rate_hz",
+        s.scan_rate_hz > 0 && interval >= SDI12_INTERVAL_LIMITS_S[0] && interval <= SDI12_INTERVAL_LIMITS_S[1],
+        `Read every ${SDI12_INTERVAL_LIMITS_S[0]} to ${SDI12_INTERVAL_LIMITS_S[1]} s`
+    );
+    need("channels_enabled", s.channels_enabled.length > 0, "At least one channel must be enabled");
+    need("channels_enabled", outside.length === 0, `Channel ${outside.join(", ")} has no sensor`);
+    const missingUnit = channelsMissingUnit(s);
+    need("calibration_units", missingUnit.length === 0, `Choose the unit of the calibration on ${missingUnit.map((ch) => inputName(s, ch)).join(", ")}.`);
     return errors;
 }
 

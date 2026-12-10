@@ -1,0 +1,28 @@
+# One service of a box's extra device (a vibrating-wire logger or an SDI-12 bus),
+# listed in the profile's `extra_sources`. The instance is `<binary>.<source id>`:
+# `vwire.<id>` or `sdi12.<id>` reads the device, `archiver.<id>` and `exporter.<id>`
+# archive and export it. Each reads /etc/avena-rs/<instance>.env.json.
+# scripts/install-edge-services.sh installs, enables and starts them.
+
+[Unit]
+Description=Avena %i
+Wants=network-online.target
+After=network-online.target nats-leaf.service
+Requires=nats-leaf.service
+
+[Service]
+Type=simple
+User=user
+Group=user
+# The SDI-12 bridge is a serial device.
+SupplementaryGroups=dialout
+WorkingDirectory=/home/user/avena-rs/rust-ljm
+Environment=AVENA_CONFIG_DIR=/etc/avena-rs
+ExecStart=/usr/local/libexec/avena-rs/avena-service-run.sh %i
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

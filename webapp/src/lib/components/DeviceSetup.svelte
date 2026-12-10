@@ -10,6 +10,8 @@
         inputName,
         normalizeLabJackConfig,
         rawUnit,
+        SDI12_VALUES,
+        sdi12Count,
         sensorTypes,
         sweepOf,
         TEMPERATURE_OFFSET,
@@ -90,8 +92,10 @@
     const sensor = $derived(formData.sensor_settings);
     /** The CR6 settings of a vibrating-wire device; `undefined` for a LabJack. The kind never changes while editing. */
     const vw = $derived(sensor.vwire);
-    /** Inputs listed in the channel table: LabJack inputs below `max_channels`, or the gauges of the modules. */
-    const inputs = $derived(Array.from({ length: vw ? gaugeCount(sensor) : formData.max_channels || 0 }, (_, index) => index));
+    /** The bridge and sensors of an SDI-12 device; `undefined` otherwise. */
+    const sdi = $derived(sensor.sdi12);
+    /** Inputs listed in the channel table: LabJack inputs below `max_channels`, the gauges of the modules, or the SDI-12 values. */
+    const inputs = $derived(Array.from({ length: vw ? gaugeCount(sensor) : sdi ? sdi12Count(sensor) : formData.max_channels || 0 }, (_, index) => index));
     /** One row per enabled channel, in channel order. */
     const rows = $derived(channelsOf(sensor));
     const byChannel = $derived(new Map(rows.map((row) => [row.channel, row])));
@@ -235,6 +239,17 @@
         }
         formData.sensor_settings.vwire.modules = modules;
         formData.max_channels = modules.length * GAUGES_PER_MODULE;
+    }
+
+    /** Reads the SDI-12 sensor address box (`0, 1`); keeps the box when it holds no address. */
+    function setSensors(input: HTMLInputElement) {
+        const sensors = input.value.split(/[\s,]+/).filter(Boolean);
+        if (!formData.sensor_settings.sdi12 || sensors.length === 0) {
+            input.value = formData.sensor_settings.sdi12?.sensors.join(", ") ?? "";
+            return;
+        }
+        formData.sensor_settings.sdi12.sensors = sensors;
+        formData.max_channels = sensors.length * SDI12_VALUES;
     }
 
     /** Changes one geophone parameter. Returns `false` when the result is not a calibration. */
@@ -506,6 +521,25 @@ Props:
                 <input id="modules" type="text" class="field num" value={vw.modules.join(", ")} onchange={(event) => setModules(event.currentTarget)} />
                 {@render err("modules")}
             </div>
+            {:else if sdi}
+            <div class="panel flex flex-col gap-3 p-4">
+                <label class="cap" for="interval">Interval</label>
+                <div class="flex items-baseline gap-2">
+                    <input id="interval" type="number" min="1" value={Math.round(1 / sensor.scan_rate_hz)}
+                        onchange={(event) => (formData.sensor_settings.scan_rate_hz = 1 / Math.max(1, Number(event.currentTarget.value) || 60))}
+                        class="field num w-28 text-lg [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none" />
+                    <span class="num text-sm text-muted">s</span>
+                </div>
+                {@render err("scan_rate_hz")}
+            </div>
+            <div class="panel flex flex-col gap-3 p-4">
+                <label class="cap" for="port">Serial port</label>
+                <input id="port" type="text" class="field num" placeholder="/dev/serial/by-id/..." bind:value={sdi.port} />
+                {@render err("port")}
+                <label class="cap" for="sensors">Sensor addresses</label>
+                <input id="sensors" type="text" class="field num" value={sdi.sensors.join(", ")} onchange={(event) => setSensors(event.currentTarget)} />
+                {@render err("sensors")}
+            </div>
             {:else}
             <div class="panel flex flex-col gap-3 p-4">
                 <label class="cap" for="rate">Rate</label>
@@ -596,12 +630,12 @@ Props:
                     {@render field("asset_number", "Asset number", formData.asset_number, (v) => (formData.asset_number = v), "number")}
                     {@render field("site_id", "Site", formData.site_id, (v) => (formData.site_id = v))}
                     {@render field("box_id", "Box", formData.box_id, (v) => (formData.box_id = v))}
-                    {#if !vw}{@render field("source_type", "Source type", formData.source_type, (v) => (formData.source_type = v))}{/if}
+                    {#if !vw && !sdi}{@render field("source_type", "Source type", formData.source_type, (v) => (formData.source_type = v))}{/if}
                     {@render field("source_id", "Source", formData.source_id, (v) => (formData.source_id = v))}
                     {@render field("nats_subject", "NATS subject", formData.nats_subject, (v) => (formData.nats_subject = v))}
                     {@render field("nats_stream", "NATS stream", formData.nats_stream, (v) => (formData.nats_stream = v))}
                     {@render field("rotate_secs", "Rotate seconds", formData.rotate_secs, (v) => (formData.rotate_secs = v), "number")}
-                    {#if !vw}
+                    {#if !vw && !sdi}
                         {@render field("scans_per_read", "Scans per read", sensor.scans_per_read, (v) => (formData.sensor_settings.scans_per_read = v), "number")}
                         {@render field("max_channels", "Max channels", formData.max_channels, (v) => (formData.max_channels = v), "number")}
                     {/if}

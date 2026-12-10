@@ -2,18 +2,21 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="${1:-}"
+# An instance is a binary, or `<binary>.<source id>` for a box's extra device (its
+# environment is then `<binary>.<source id>.env.json`).
+INSTANCE="${1:-}"
+APP_NAME="${INSTANCE%%.*}"
 
 case "$APP_NAME" in
-  streamer|archiver|exporter|camera) ;;
+  streamer|archiver|exporter|camera|vwire|sdi12) ;;
   *)
-    echo "Usage: $0 <streamer|archiver|exporter|camera>" >&2
+    echo "Usage: $0 <streamer|archiver|exporter|camera|vwire|sdi12>[.<source id>]" >&2
     exit 2
     ;;
 esac
 
 CONFIG_DIR="${AVENA_CONFIG_DIR:-$ROOT_DIR}"
-CONFIG_FILE="$CONFIG_DIR/${APP_NAME}.env.json"
+CONFIG_FILE="$CONFIG_DIR/${INSTANCE}.env.json"
 if [[ -x "$ROOT_DIR/$APP_NAME" ]]; then
   BIN_PATH="$ROOT_DIR/$APP_NAME"
 else

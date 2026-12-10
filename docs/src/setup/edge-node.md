@@ -237,8 +237,9 @@ B=target/edge-config/$BOX_ID
 sudo install -m 0644 $B/nats-leaf.conf           /etc/containers/systemd/nats-leaf.conf
 sudo install -m 0644 $B/nats-leaf.container       /etc/containers/systemd/nats-leaf.container
 sudo install -m 0644 shared/nats-exporter.container /etc/containers/systemd/nats-exporter.container
-sudo install -m 0644 shared/config.alloy          /etc/containers/systemd/config.alloy
+sudo install -m 0644 $B/config.alloy             /etc/containers/systemd/config.alloy
 sudo install -m 0644 $B/alloy.container           /etc/containers/systemd/alloy.container
+sudo install -m 0644 shared/alloy.volume           /etc/containers/systemd/alloy.volume
 sudo systemctl daemon-reload
 sudo systemctl enable --now nats-leaf nats-exporter alloy
 ```

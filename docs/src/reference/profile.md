@@ -66,6 +66,36 @@ missing or empty.
 | `output_dir` | yes | Written to the streamer's environment; the streamer does not currently use it. |
 | `exporter_http_url` | yes | Written to the streamer's environment; not used by the current services. |
 
+## `monitoring`
+
+Optional.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `wattdog` | no | `host:port` of the box's [WattDog](https://github.com/oats-center/wattdog) metrics endpoint (it runs on the PiKVM, which has Bluetooth), such as `192.168.1.11:9107`. Alloy then scrapes it every 15 s and sends it to central Prometheus with `service="wattdog"`. |
+
+## `extra_sources`
+
+Optional. Further devices on the box besides the LabJack: each entry is a CR6
+vibrating-wire logger (`type` `vwire`) or an SDI-12 bus (`type` `sdi12`).
+`scripts/install-edge-services.sh` runs a reader, an archiver and an exporter
+for each, as the systemd instances `avena-source@vwire.<id>` (or
+`sdi12.<id>`), `avena-source@archiver.<id>` and `avena-source@exporter.<id>`.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `type` | yes | `vwire` or `sdi12`. |
+| `id` | yes | Source name in subjects and unit names, such as `i65-vw1`. |
+| `name`, `asset_number` | yes | As for the LabJack. |
+| `sensor_settings` | yes | Initial [device configuration](kv-config.md) settings, with the `vwire` or `sdi12` block. |
+| `max_channels` | no | Default: the number of enabled channels. |
+| `stream` | no | JetStream stream. Default: the type. |
+| `rotate_secs` | no | Default `300`. |
+| `kv_key` | no | Default `<site>.<box>.<id>.config`. |
+
+The renderer writes `<binary>.<id>.env.json` for each service and
+`<id>-kv.generated.json`, the document to seed into the key-value bucket.
+
 ## `labjack`
 
 | Field | Required | Meaning |
