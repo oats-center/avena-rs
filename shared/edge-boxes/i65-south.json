@@ -36,7 +36,7 @@
     "name": "I65-South",
     "asset_number": 1003,
     "max_channels": 8,
-    "ip": "192.168.1.0",
+    "ip": "192.168.1.101",
     "serial": "ANY",
     "identifier": "",
     "usb_id": "ANY",

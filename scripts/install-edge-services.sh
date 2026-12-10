@@ -126,6 +126,10 @@ HAS_CAMERA=false
 if sudo test -s /etc/avena-camera.env || sudo test -s /etc/avena-camera-live.env; then
   HAS_CAMERA=true
   install_unit avena-camera-live.service
+  sudo install -d -m 0755 /etc/systemd/system/avena-camera-live.service.d
+  sudo install -m 0644 \
+    "$REPO_ROOT/shared/systemd/10-nats-ready.conf" \
+    /etc/systemd/system/avena-camera-live.service.d/10-nats-ready.conf
 fi
 
 # Extra devices (profile `extra_sources`): a reader, an archiver and an exporter
