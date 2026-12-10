@@ -363,6 +363,75 @@ someone watches.
 **Check:** `systemctl is-active avena-camera-live` prints `active`, and the
 camera button appears on the box's plot page in the webapp.
 
+## 11a. Install WattDog on the PiKVM (if the box has a PowerMon)
+
+[WattDog](https://github.com/oats-center/wattdog) reads a Thornwave PowerMon
+battery monitor over Bluetooth Low Energy and serves its readings on port 9107.
+The LattePanda has no Bluetooth, so WattDog runs on the box's PiKVM (a CM4),
+whose radio PiKVM switches off. As root on the PiKVM, with `rw` first and `ro`
+after every change to its files:
+
+1. **Radio.** In `/boot/config.txt`, comment out `dtoverlay=disable-bt`
+   (the serial console moves to `ttyS0`; nothing else uses `ttyAMA0`).
+   `pacman -S bluez bluez-utils bluez-libs` and `systemctl enable bluetooth`.
+   The kernel attaches the chip by itself, so PiKVM's `raspberrypi-btuart`
+   service is not needed. Reboot; `btmgmt info` lists `hci0`.
+2. **bluetoothd on a read-only root, LE only.** BlueZ 5.88 cannot open its
+   classic (BR/EDR) ATT socket on PiKVM's 6.12 kernel (`getsockopt(L2CAP_OPTIONS):
+   Operation not supported`, then "Unable to register new adapter"), and it wants
+   to write `/var/lib/bluetooth`. Set `ControllerMode = le` in
+   `/etc/bluetooth/main.conf`, create `/var/lib/bluetooth` (mode 0700) and add
+   `/etc/systemd/system/bluetooth.service.d/pikvm-ro.conf`:
+
+   ```ini
+   [Service]
+   StateDirectory=
+   TemporaryFileSystem=/var/lib/bluetooth:mode=0700
+   ExecStartPre=-/usr/bin/btmgmt --index 0 power off
+   ExecStartPre=-/usr/bin/btmgmt --index 0 le on
+   ExecStartPre=-/usr/bin/btmgmt --index 0 bredr off
+   ```
+
+   **Check:** `bluetoothctl show` prints `Powered: yes`, and `bluetoothctl scan le`
+   lists the PowerMon by its name (I-65 North: `I65-Load`).
+3. **WattDog.** Install the `linux-arm64-rpi64` release binary as
+   `/usr/local/bin/wattdog`, its `systemd/wattdog.service` with
+   `ReadWritePaths=/run/wattdog`, a `wattdog` system user, and
+   `/etc/tmpfiles.d/wattdog.conf` containing `d /run/wattdog 0750 wattdog wattdog 3d`
+   (its Parquet history stays in RAM for three days; Prometheus keeps the rest).
+   In `/etc/wattdog/config.toml` (mode 0600, owner `wattdog`) set
+   `[data] dir = "/run/wattdog"` and `[metrics] listen = "0.0.0.0:9107"`. WattDog
+   needs at least one state; for monitoring only, use one whose `off` threshold
+   cannot be reached (`voltage1_volts <= -100`) and whose actions GET
+   `http://127.0.0.1:9107/healthz`. The state's `serial` is the PowerMon's
+   decimal serial: `RUST_LOG=debug wattdog --dry-run` logs it with every
+   advertisement.
+4. **Address.** Give the PiKVM a fixed LAN address in
+   `/etc/systemd/network/eth0.network` (I-65 North: `192.168.1.11`) and put
+   `host:9107` in the profile's `monitoring.wattdog`. The box's Alloy then
+   scrapes it with `service="wattdog"`.
+
+**Check:** from the box, `curl -s http://<pikvm>:9107/metrics | grep voltage1`
+prints the battery voltage.
+
+**Low-battery recipe.** WattDog's state can shut the LattePanda down through the
+PiKVM's ATX cable when the battery runs low, so the PiKVM, modem and switch keep
+running while the panels recharge, and start it again later. I-65 North (12 V
+100 Ah LiFePO4, about 19 W for the whole box) uses:
+
+| | Trigger | Actions (PiKVM API on `https://admin:<password>@127.0.0.1`) |
+|---|---|---|
+| off | `voltage1_volts <= 12.8` for 10 min, then held off at least 3 h | `POST /api/atx/power?action=off&wait=1`; wait up to 3 min for `/api/atx` `/result/leds/power` to be `false`; `POST ...action=off_hard&wait=1` |
+| on | `voltage1_volts >= 13.5` for 30 min (panels charging hard), held 1 h | `POST /api/atx/power?action=on&wait=1` |
+
+PiKVM's ATX actions only act when needed (`on` only while the power LED is off,
+`off` and `off_hard` only while it is on), so WattDog repeating a step is
+harmless. Set `[http] allow_invalid_certs = true` for PiKVM's self-signed
+certificate and keep the config at mode 0600, since the URLs hold the PiKVM
+password. Fedora powers off on a short power-button press (logind's default).
+WattDog compares voltage only (it cannot use state of charge), so tune the
+thresholds from the Prometheus history.
+
 ## 12. Reboot and verify
 
 A box that works until its first power cut is not finished. Install the status

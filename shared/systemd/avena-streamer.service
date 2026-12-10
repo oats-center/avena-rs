@@ -1,7 +1,9 @@
 [Unit]
 Description=Avena LabJack streamer
-Wants=network-online.target
-After=network-online.target nats-leaf.service
+# Start with the clock synced, or readers stamp data (and set the CR6 clock)
+# with a wrong boot clock. chrony-wait gives up after 180 s.
+Wants=network-online.target time-sync.target
+After=network-online.target nats-leaf.service time-sync.target
 Requires=nats-leaf.service
 
 [Service]

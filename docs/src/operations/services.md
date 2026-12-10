@@ -39,7 +39,8 @@ systemd leaves it stopped instead of hammering a device that is unplugged or
 unpowered. Fix the LabJack, then start the service by hand.
 
 Host services the stack relies on: `NetworkManager`, `chronyd` (timestamps are
-only as good as the clock), `sshd` and `tailscaled` (remote access and the
+only as good as the clock; `chrony-wait` holds the readers at boot until it has
+synced, for up to 180 s), `sshd` and `tailscaled` (remote access and the
 `.oats` names).
 
 Some boxes also run `wattdog.service`, which watches the battery and solar

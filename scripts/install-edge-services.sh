@@ -147,6 +147,8 @@ if [[ ${#EXTRA_UNITS[@]} -gt 0 ]]; then
 fi
 
 sudo systemctl daemon-reload
+# Holds time-sync.target until chrony has synced (see the reader units).
+sudo systemctl enable chrony-wait.service
 sudo systemctl enable avena-streamer avena-archiver avena-exporter
 if [[ ${#EXTRA_UNITS[@]} -gt 0 ]]; then
   sudo systemctl enable "${EXTRA_UNITS[@]}"
