@@ -407,12 +407,10 @@ after every change to its files:
    decimal serial: `RUST_LOG=debug wattdog --dry-run` logs it with every
    advertisement.
 4. **Address.** Give the PiKVM a fixed LAN address in
-   `/etc/systemd/network/eth0.network` (I-65 North: `192.168.1.11`) and put
-   `host:9107` in the profile's `monitoring.wattdog`. The box's Alloy then
-   scrapes it with `service="wattdog"`.
+   `/etc/systemd/network/eth0.network` (I-65 North: `192.168.1.11`).
 
-**Check:** from the box, `curl -s http://<pikvm>:9107/metrics | grep voltage1`
-prints the battery voltage.
+**Check:** on the PiKVM, `curl -s http://127.0.0.1:9107/metrics | grep voltage1`
+prints the battery voltage. Step 11b sends it to central Prometheus.
 
 **Low-battery recipe.** WattDog's state can shut the LattePanda down through the
 PiKVM's ATX cable when the battery runs low, so the PiKVM, modem and switch keep
@@ -431,6 +429,30 @@ certificate and keep the config at mode 0600, since the URLs hold the PiKVM
 password. Fedora powers off on a short power-button press (logind's default).
 WattDog compares voltage only (it cannot use state of charge), so tune the
 thresholds from the Prometheus history.
+
+## 11b. Send the PiKVM's metrics to Prometheus
+
+Every PiKVM, with or without a PowerMon, reports its own system metrics, and its
+WattDog readings when it has one, straight to central Prometheus. It keeps
+reporting while the box is off. Copy `scripts/install-pikvm-metrics.sh` to the
+PiKVM and, as root:
+
+```bash
+bash install-pikvm-metrics.sh <box id>             # no PowerMon
+bash install-pikvm-metrics.sh <box id> --wattdog   # with WattDog on port 9107
+```
+
+It installs `prometheus-node-exporter` (listening on 127.0.0.1 only) and
+Prometheus in agent mode as `pikvm-metrics.service`, buffering in `/run` so the
+root filesystem can stay read-only. Labels are the same on every PiKVM:
+
+| Metrics | `job` | `instance` |
+|---|---|---|
+| System (CPU, memory, disk, temperature) | `avena-rs` | `pikvm-<box id>` (also `nodename`) |
+| WattDog | `thornwave_exporter` | `<box id>-kvm` |
+
+**Check:** in Prometheus, `node_load1{instance="pikvm-<box id>"}` and, with a
+PowerMon, `wattdog_voltage1_volts{instance="<box id>-kvm"}` have fresh values.
 
 ## 12. Reboot and verify
 

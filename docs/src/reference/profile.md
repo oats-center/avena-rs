@@ -66,14 +66,6 @@ missing or empty.
 | `output_dir` | yes | Written to the streamer's environment; the streamer does not currently use it. |
 | `exporter_http_url` | yes | Written to the streamer's environment; not used by the current services. |
 
-## `monitoring`
-
-Optional.
-
-| Field | Required | Meaning |
-|---|---|---|
-| `wattdog` | no | `host:port` of the box's [WattDog](https://github.com/oats-center/wattdog) metrics endpoint (it runs on the PiKVM, which has Bluetooth), such as `192.168.1.11:9107`. Alloy then scrapes it every 15 s and sends it to central Prometheus with `service="wattdog"`. |
-
 ## `extra_sources`
 
 Optional. Further devices on the box besides the LabJack: each entry is a CR6

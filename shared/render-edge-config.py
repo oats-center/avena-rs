@@ -281,28 +281,9 @@ def render_nats_leaf_container(config: dict, repo: Path) -> str:
 
 
 def render_config_alloy(config: dict, repo: Path) -> str:
-    """Alloy's config: shared/config.alloy, plus a scrape of the WattDog daemon at
-    `monitoring.wattdog` (host:port, normally on the PiKVM) when the profile sets it."""
-    alloy = (repo / "shared/config.alloy").read_text(encoding="utf-8")
-    wattdog = config.get("monitoring", {}).get("wattdog")
-    if not wattdog:
-        return alloy
-    return alloy + f"""
-// WattDog (battery monitor over Bluetooth, on the PiKVM): its PowerMon readings
-// and state, from the profile's monitoring.wattdog.
-prometheus.scrape "wattdog" {{
-  targets = [{{
-    __address__ = "{wattdog}",
-    job         = "avena-rs",
-    instance    = sys.env("NODE_NAME"),
-    server      = sys.env("NODE_NAME"),
-    service     = "wattdog",
-  }}]
-  scrape_interval = "15s"
-  scrape_timeout  = "10s"
-  forward_to = [prometheus.remote_write.oats.receiver]
-}}
-"""
+    """Alloy's config: shared/config.alloy. (A PowerMon is reported by the PiKVM
+    itself, through scripts/install-pikvm-metrics.sh, not by the box.)"""
+    return (repo / "shared/config.alloy").read_text(encoding="utf-8")
 
 
 def camera_env(config: dict) -> dict:
