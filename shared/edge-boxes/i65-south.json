@@ -35,7 +35,7 @@
   "labjack": {
     "name": "I65-South",
     "asset_number": 1003,
-    "max_channels": 8,
+    "max_channels": 12,
     "ip": "192.168.1.101",
     "serial": "ANY",
     "identifier": "",
@@ -53,7 +53,11 @@
         4,
         5,
         6,
-        7
+        7,
+        8,
+        9,
+        10,
+        11
       ],
       "gains": 1,
       "data_formats": [
@@ -64,9 +68,17 @@
         "voltage",
         "voltage",
         "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
+        "voltage",
         "voltage"
       ],
       "measurement_units": [
+        "V",
+        "V",
+        "V",
+        "V",
         "V",
         "V",
         "V",
@@ -105,5 +117,174 @@
       }
     }
   },
-  "service_user": "avena"
+  "service_user": "avena",
+  "extra_sources": [
+    {
+      "type": "vwire",
+      "id": "i65-vw2",
+      "name": "I65-South-VW",
+      "asset_number": 3003,
+      "max_channels": 8,
+      "stream": "vwire",
+      "rotate_secs": 300,
+      "sensor_settings": {
+        "scan_rate_hz": 100,
+        "scans_per_read": 1,
+        "channels_enabled": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "gains": 1,
+        "labjack_on_off": true,
+        "calibrations": {
+          "0": {
+            "type": "identity"
+          },
+          "1": {
+            "type": "identity"
+          },
+          "2": {
+            "type": "identity"
+          },
+          "3": {
+            "type": "identity"
+          },
+          "4": {
+            "type": "identity"
+          },
+          "5": {
+            "type": "identity"
+          },
+          "6": {
+            "type": "identity"
+          },
+          "7": {
+            "type": "identity"
+          }
+        },
+        "vwire": {
+          "logger": "192.168.1.13",
+          "modules": [
+            20
+          ]
+        }
+      }
+    },
+    {
+      "type": "sdi12",
+      "id": "i65-sdi2",
+      "name": "I65-South-Soil",
+      "asset_number": 4002,
+      "max_channels": 12,
+      "stream": "sdi12",
+      "rotate_secs": 3600,
+      "sensor_settings": {
+        "scan_rate_hz": 0.016667,
+        "scans_per_read": 1,
+        "channels_enabled": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "gains": 1,
+        "labjack_on_off": true,
+        "calibrations": {
+          "0": {
+            "type": "linear",
+            "a": 0.0003879,
+            "b": -0.6956,
+            "unit": "m\u00b3/m\u00b3"
+          },
+          "1": {
+            "type": "identity",
+            "unit": "\u00b0C"
+          },
+          "2": {
+            "type": "identity",
+            "unit": "\u00b5S/cm"
+          },
+          "3": {
+            "type": "linear",
+            "a": 0.0003879,
+            "b": -0.6956,
+            "unit": "m\u00b3/m\u00b3"
+          },
+          "4": {
+            "type": "identity",
+            "unit": "\u00b0C"
+          },
+          "5": {
+            "type": "identity",
+            "unit": "\u00b5S/cm"
+          },
+          "6": {
+            "type": "linear",
+            "a": 0.0003879,
+            "b": -0.6956,
+            "unit": "m\u00b3/m\u00b3"
+          },
+          "7": {
+            "type": "identity",
+            "unit": "\u00b0C"
+          },
+          "8": {
+            "type": "identity",
+            "unit": "\u00b5S/cm"
+          },
+          "9": {
+            "type": "linear",
+            "a": 0.0003879,
+            "b": -0.6956,
+            "unit": "m\u00b3/m\u00b3"
+          },
+          "10": {
+            "type": "identity",
+            "unit": "\u00b0C"
+          },
+          "11": {
+            "type": "identity",
+            "unit": "\u00b5S/cm"
+          }
+        },
+        "channel_names": {
+          "0": "S0 VWC",
+          "1": "S0 temp",
+          "2": "S0 EC",
+          "3": "S1 VWC",
+          "4": "S1 temp",
+          "5": "S1 EC",
+          "6": "S2 VWC",
+          "7": "S2 temp",
+          "8": "S2 EC",
+          "9": "S3 VWC",
+          "10": "S3 temp",
+          "11": "S3 EC"
+        },
+        "sdi12": {
+          "port": "/dev/serial/by-id/usb-Arduino_LLC_Arduino_Nano_Every_928CA97F515453484D202020FF0A272C-if00",
+          "sensors": [
+            "0",
+            "1",
+            "2",
+            "3"
+          ]
+        }
+      }
+    }
+  ]
 }

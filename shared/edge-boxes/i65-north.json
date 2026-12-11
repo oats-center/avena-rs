@@ -144,63 +144,6 @@
   "service_user": "avena",
   "extra_sources": [
     {
-      "type": "vwire",
-      "id": "i65-vw1",
-      "name": "I65-VW",
-      "asset_number": 3002,
-      "max_channels": 8,
-      "stream": "vwire",
-      "rotate_secs": 300,
-      "sensor_settings": {
-        "scan_rate_hz": 100,
-        "scans_per_read": 1,
-        "channels_enabled": [
-          0,
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7
-        ],
-        "gains": 1,
-        "labjack_on_off": true,
-        "calibrations": {
-          "0": {
-            "type": "identity"
-          },
-          "1": {
-            "type": "identity"
-          },
-          "2": {
-            "type": "identity"
-          },
-          "3": {
-            "type": "identity"
-          },
-          "4": {
-            "type": "identity"
-          },
-          "5": {
-            "type": "identity"
-          },
-          "6": {
-            "type": "identity"
-          },
-          "7": {
-            "type": "identity"
-          }
-        },
-        "vwire": {
-          "logger": "192.168.1.13",
-          "modules": [
-            20
-          ]
-        }
-      }
-    },
-    {
       "type": "sdi12",
       "id": "i65-sdi1",
       "name": "I65-North-Soil",
