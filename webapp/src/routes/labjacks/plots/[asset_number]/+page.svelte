@@ -109,7 +109,7 @@
         initial?: "screen" | "capture";
         job: ExportJob;
     } | null>(null);
-    /** Most channels plotted at once: `PUBLIC_MAX_PLOT_CHANNELS`, else 2. */
+    /** Most channels plotted at once: `PUBLIC_MAX_PLOT_CHANNELS`, else no limit. */
     const maxPlotChannels = plotChannelLimit(env.PUBLIC_MAX_PLOT_CHANNELS);
     /** Channels chosen for plotting, at most {@link maxPlotChannels}. Only these are received. */
     let selectedPlotChannels = $state<Set<number>>(new Set());
@@ -639,7 +639,7 @@ connection closes, the header reads Offline and Reconnect opens a new one and
 subscribes again from the config in memory, keeping the screen's settings.
 
 Live data (`LiveFeed` in `$lib/plot/live-feed.svelte`): subscribes only to the ticked
-channels (two at first, at most `PUBLIC_MAX_PLOT_CHANNELS` or two), one subject each,
+channels (two at first, then any of them, or at most `PUBLIC_MAX_PLOT_CHANNELS`), one subject each,
 built by `liveLabJackChannelSubject`; above 2000 Hz the view subjects
 (`viewLabJackChannelSubject`, a decimated copy, see `$lib/view-stream`), and the header
 then reads e.g. `10000 Hz · view 2000 Hz`. The windows on offer follow the rate of the

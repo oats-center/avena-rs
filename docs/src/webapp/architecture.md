@@ -111,7 +111,8 @@ When you come from the list page, the configuration is already in memory: the
 page subscribes from that copy at once and checks it against the bucket
 meanwhile, starting over only if the stored configuration differs.
 
-You choose up to two channels to plot, and the page subscribes to the live
+The page opens with two channels ticked and you can tick any of the others
+(the server can cap this with `PUBLIC_MAX_PLOT_CHANNELS`). It subscribes to the live
 subjects of those channels only, with plain NATS subscriptions. Subscriptions
 follow the selection: deselecting a channel unsubscribes it and drops what it
 had, and selecting it again starts an empty plot that fills from that moment.

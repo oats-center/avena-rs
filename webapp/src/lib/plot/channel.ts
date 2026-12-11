@@ -45,8 +45,12 @@ export const SNAPSHOT_OVERSCAN_FACTOR = 1.25;
 /** Channels plotted when the page opens. */
 export const INITIAL_PLOT_CHANNELS = 2;
 
-/** Most channels plotted at once, unless the server sets `PUBLIC_MAX_PLOT_CHANNELS`. */
-export const MAX_PLOT_CHANNELS = 2;
+/**
+ * Most channels plotted at once, unless the server sets `PUBLIC_MAX_PLOT_CHANNELS`: no
+ * limit, so every enabled channel can be ticked (the page still opens with
+ * {@link INITIAL_PLOT_CHANNELS}).
+ */
+export const MAX_PLOT_CHANNELS = Number.POSITIVE_INFINITY;
 
 /**
  * Reads the most channels plotted at once from the server's `PUBLIC_MAX_PLOT_CHANNELS`.
@@ -57,8 +61,8 @@ export const MAX_PLOT_CHANNELS = 2;
  * @example
  * ```ts
  * plotChannelLimit("6");       // 6
- * plotChannelLimit(undefined); // 2
- * plotChannelLimit("lots");    // 2
+ * plotChannelLimit(undefined); // Infinity (no limit)
+ * plotChannelLimit("lots");    // Infinity
  * ```
  */
 export function plotChannelLimit(value: string | undefined): number {

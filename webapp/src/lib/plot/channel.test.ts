@@ -43,8 +43,9 @@ describe('plot selection', () => {
         expect([...pickInitialPlotChannels([0, 1, 2, 3], new Set([3, 2]))]).toEqual([2, 3]);
         expect([...pickInitialPlotChannels([0, 1, 2], new Set([2, 9]))]).toEqual([2, 0]);
     });
-    it('refuses a third channel and removes unticked ones', () => {
-        expect(togglePlotSelection(new Set([1, 2]), 3, true)).toBeNull();
+    it('adds any channel by default, refuses one past a set limit, and removes unticked ones', () => {
+        expect([...togglePlotSelection(new Set([1, 2]), 3, true)!]).toEqual([1, 2, 3]);
+        expect(togglePlotSelection(new Set([1, 2]), 3, true, 2)).toBeNull();
         expect([...togglePlotSelection(new Set([1]), 3, true)!]).toEqual([1, 3]);
         expect([...togglePlotSelection(new Set([1, 2]), 1, false)!]).toEqual([2]);
     });
@@ -56,12 +57,12 @@ describe('plot selection', () => {
         expect([...pickInitialPlotChannels([0, 1, 2, 3], undefined, 6)]).toEqual([0, 1]);
         expect([...pickInitialPlotChannels([0, 1, 2], new Set([0, 1, 2]), 2)]).toEqual([0, 1]);
     });
-    it('reads the limit from the server setting, falling back to two', () => {
+    it('reads the limit from the server setting, falling back to no limit', () => {
         expect(plotChannelLimit('6')).toBe(6);
-        expect(plotChannelLimit(undefined)).toBe(2);
-        expect(plotChannelLimit('0')).toBe(2);
-        expect(plotChannelLimit('2.5')).toBe(2);
-        expect(plotChannelLimit('lots')).toBe(2);
+        expect(plotChannelLimit(undefined)).toBe(Infinity);
+        expect(plotChannelLimit('0')).toBe(Infinity);
+        expect(plotChannelLimit('2.5')).toBe(Infinity);
+        expect(plotChannelLimit('lots')).toBe(Infinity);
     });
 });
 

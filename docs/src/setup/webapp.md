@@ -70,7 +70,8 @@ unique between boxes, so the plot address carries the configuration key:
 /labjacks/plots/1001?key=i69.i69-mu1.i69-lj2.config
 ```
 
-The plot page shows up to two channels at a time and receives only the ones
+The plot page opens with two channels ticked; you can tick any of the others
+(set `PUBLIC_MAX_PLOT_CHANNELS` to cap how many). It receives only the ones
 you select, so selecting a channel again starts an empty plot. Each channel
 says whether it shows raw volts or calibrated values and in which unit; a
 calibrated channel also shows its latest raw reading in volts. The unit is the
